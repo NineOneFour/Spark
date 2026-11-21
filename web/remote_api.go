@@ -1,13 +1,12 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,11 +16,11 @@ import (
 	"unicode"
 )
 
-// The sync API (see api.go). Ingest is a plain Markdown write after checking
-// the snapshot against format.md; sanitizing happens at display, on every
+// The sync API (see api.go). Ingest is a plain write of the Markdown to the
+// snapshots table after checking the snapshot against format.md; sanitizing happens at display, on every
 // render. The remote never runs pushed content.
 
-// localFileRe is a local file id as the collector names it (projectName__
+// localFileRe is a local snapshot id as a local Spark derives it (projectName__
 // projectType, camel case of letters and digits), so a pushed id can never
 // hold a path separator, a dot, or a third "__".
 var localFileRe = regexp.MustCompile(`^[\p{L}\p{N}]+__[\p{L}\p{N}]+$`)
@@ -36,7 +35,7 @@ func (m *remoteMode) requireKey(next http.HandlerFunc) http.HandlerFunc {
 		hash := tokenHash(key)
 		var acct *account
 		ip := s.clientIP(r)
-		v, after, err := s.auth.lock.apiAttempt(s.cfg, ip, func() (bool, error) {
+		v, after, err := s.lock.apiAttempt(s.cfg, ip, func() (bool, error) {
 			if key == "" {
 				return false, nil
 			}
@@ -75,8 +74,8 @@ func (m *remoteMode) requireKey(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "too many wrong API keys from this address; try again in "+waitText(v.wait), http.StatusTooManyRequests)
 			return
 		}
-		if ok, wait := m.rate.allow(acct.Username, s.cfg.APIRate); !ok {
-			if m.rate.shouldLog(acct.Username) {
+		if ok, wait := s.rate.allow(acct.Username, s.cfg.APIRate); !ok {
+			if s.rate.shouldLog(acct.Username) {
 				s.securityEvent(r, "api throttled", acct.Username, "rate_per_minute", s.cfg.APIRate)
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
@@ -89,22 +88,26 @@ func (m *remoteMode) requireKey(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // noteKeyUse records when a key was last used, for the account page. It is
-// written at most hourly, so pushes don't rewrite accounts.json each time.
+// written at most hourly, so pushes don't write to the database each time.
 func (m *remoteMode) noteKeyUse(username, hash string) {
 	now := time.Now().UTC()
-	err := m.s.auth.update(func(d *accountsData) (bool, error) {
-		a := d.find(username)
-		if a == nil {
-			return false, nil
-		}
-		i := slices.IndexFunc(a.Keys, func(k apiKey) bool { return k.Hash == hash })
-		if i < 0 || (a.Keys[i].LastUsed != nil && now.Sub(*a.Keys[i].LastUsed) < keyUseEvery) {
-			return false, nil
-		}
-		a.Keys[i].LastUsed = &now
-		return true, nil
-	})
+	db := m.s.store.db
+	var lastUsed sql.NullString
+	err := db.QueryRow("SELECT last_used FROM api_keys WHERE username = ? AND hash = ?", username, hash).Scan(&lastUsed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return
+	}
 	if err != nil {
+		log.Printf("save key use: %v", err)
+		return
+	}
+	if lastUsed.Valid {
+		// An unreadable time counts as never used, and is replaced.
+		if at, perr := parseTime(lastUsed.String); perr == nil && now.Sub(at) < keyUseEvery {
+			return
+		}
+	}
+	if _, err := db.Exec("UPDATE api_keys SET last_used = ? WHERE username = ? AND hash = ?", timeText(now), username, hash); err != nil {
 		log.Printf("save key use: %v", err)
 	}
 }
@@ -167,7 +170,7 @@ func writeAPI(w http.ResponseWriter, v any) {
 }
 
 func (m *remoteMode) apiTypes(w http.ResponseWriter, r *http.Request) {
-	types, err := loadProjectTypes(m.s.cfg.Root)
+	types, err := m.s.loadProjectTypes()
 	if err != nil {
 		log.Printf("load project types: %v", err)
 		http.Error(w, "could not read the project types", http.StatusInternalServerError)
@@ -184,7 +187,7 @@ func (m *remoteMode) apiTypes(w http.ResponseWriter, r *http.Request) {
 	writeAPI(w, resp)
 }
 
-// apiPush stores a snapshot as username__id.md, overwriting the last push,
+// apiPush stores a snapshot under username__id, overwriting the last push,
 // and applies the priority and archive flag if they were sent. The remote
 // stamps a priority change with its own clock on arrival.
 func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +220,7 @@ func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	types, err := loadProjectTypes(m.s.cfg.Root)
+	types, err := m.s.loadProjectTypes()
 	if err != nil {
 		log.Printf("load project types: %v", err)
 		http.Error(w, "could not read the project types", http.StatusInternalServerError)
@@ -233,11 +236,11 @@ func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The id picks the card the file joins, so it must be the one the
-	// collector would name this snapshot; otherwise anyone could put a file
-	// of any project or type onto someone else's card.
+	// The id picks the card the file joins, so it must be the one Spark
+	// derives from this snapshot; otherwise anyone could put a file of any
+	// project or type onto someone else's card.
 	if want := camelCase(p.Name) + "__" + camelCase(p.Type); id != want {
-		http.Error(w, fmt.Sprintf("file id %s does not match the snapshot, which the collector names %s", id, want), http.StatusUnprocessableEntity)
+		http.Error(w, fmt.Sprintf("file id %s does not match the snapshot, which the skill names %s", id, want), http.StatusUnprocessableEntity)
 		return
 	}
 
@@ -246,35 +249,42 @@ func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
 	gone := false
 	limit := m.maxProjects()
 	full := 0 // the account's project count, when a new project is refused
-	// The file and its state are written under the state lock, which
-	// removing an account also holds while it renames the account's files,
-	// so a push that races a removal can't leave a file under the old name.
-	err = m.s.updateState(func(st map[string]*fileState) (bool, error) {
-		d, err := m.s.auth.load()
+	// The snapshot, its state and the project cap are checked and written in
+	// one transaction, and so is removing an account's files (retire), so a
+	// push that races a removal can't leave a snapshot under the old name.
+	// Everything inside uses tx, never the store's db.
+	err = m.s.store.tx(func(tx *sql.Tx) error {
+		ok, err := accountExists(tx, v.Username)
 		if err != nil {
-			return false, err
+			return err
 		}
-		if d.find(v.Username) == nil {
+		if !ok {
 			gone = true
-			return false, nil
+			return nil
 		}
 		if limit > 0 {
-			n, isNew, err := m.countProjects(v.Username, fileID)
+			n, isNew, err := m.countProjects(tx, v.Username, fileID)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if isNew && n >= limit {
 				full = n
-				return false, nil
+				return nil
 			}
 		}
-		if err := writeFileAtomic(filepath.Join(m.s.cfg.Root, "Projects", fileID+".md"), []byte(req.Content)); err != nil {
-			return false, err
+		content := []byte(req.Content)
+		if _, err := tx.Exec(`INSERT INTO snapshots (id, owner, content, last_updated, received_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, content = excluded.content,
+				last_updated = excluded.last_updated, received_at = excluded.received_at`,
+			fileID, v.Username, content, snapshotUpdated(content), timeText(time.Now())); err != nil {
+			return err
 		}
-		e := st[fileID]
+		e, err := getFileState(tx, fileID)
+		if err != nil {
+			return err
+		}
 		if e == nil {
-			e = seedState()
-			st[fileID] = e
+			e = &stateRow{Priority: newPriority, PrioritySet: time.Now().UTC()}
 		}
 		if req.Priority != nil {
 			e.Priority, e.PrioritySet = *req.Priority, time.Now().UTC()
@@ -282,8 +292,11 @@ func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
 		if req.Archived != nil {
 			e.Archived = *req.Archived
 		}
+		if err := putFileState(tx, fileID, e); err != nil {
+			return err
+		}
 		resp = pushResponse{Priority: e.Priority, PrioritySet: e.PrioritySet}
-		return true, nil
+		return nil
 	})
 	if gone {
 		http.Error(w, "unknown API key", http.StatusUnauthorized)
@@ -301,25 +314,19 @@ func (m *remoteMode) apiPush(w http.ResponseWriter, r *http.Request) {
 	writeAPI(w, resp)
 }
 
-// countProjects counts the account's files on this remote (archived ones
-// too; a removed account's files have another name) and reports whether
-// fileID would be a new one.
-func (m *remoteMode) countProjects(username, fileID string) (int, bool, error) {
-	entries, err := os.ReadDir(filepath.Join(m.s.cfg.Root, "Projects"))
-	if err != nil {
+// countProjects counts the account's snapshots on this remote (archived ones
+// too; a removed account's snapshots belong to another owner) and reports
+// whether fileID would be a new one.
+func (m *remoteMode) countProjects(q queryer, username, fileID string) (int, bool, error) {
+	var n int
+	if err := q.QueryRow("SELECT COUNT(*) FROM snapshots WHERE owner = ?", username).Scan(&n); err != nil {
 		return 0, false, err
 	}
-	n, isNew := 0, true
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, username+"__") && strings.HasSuffix(name, ".md") {
-			n++
-			if name == fileID+".md" {
-				isNew = false
-			}
-		}
+	var exists int
+	if err := q.QueryRow("SELECT COUNT(*) FROM snapshots WHERE id = ?", fileID).Scan(&exists); err != nil {
+		return 0, false, err
 	}
-	return n, isNew, nil
+	return n, exists == 0, nil
 }
 
 // apiPriorities returns the priority of every file the key's user pushed,
@@ -327,14 +334,21 @@ func (m *remoteMode) countProjects(username, fileID string) (int, bool, error) {
 func (m *remoteMode) apiPriorities(w http.ResponseWriter, r *http.Request) {
 	prefix := viewer(r).Username + "__"
 	out := map[string]priorityEntry{}
-	err := m.s.updateState(func(st map[string]*fileState) (bool, error) {
-		for fileID, e := range st {
-			if id, ok := strings.CutPrefix(fileID, prefix); ok {
-				out[id] = priorityEntry{Priority: e.Priority, PrioritySet: e.PrioritySet}
-			}
+	err := func() error {
+		rows, err := m.s.store.db.Query("SELECT "+stateColumns+" FROM file_state WHERE substr(id, 1, ?) = ?", len(prefix), prefix)
+		if err != nil {
+			return err
 		}
-		return false, nil
-	})
+		defer rows.Close()
+		for rows.Next() {
+			fileID, e, err := scanState(rows)
+			if err != nil {
+				return err
+			}
+			out[strings.TrimPrefix(fileID, prefix)] = priorityEntry{Priority: e.Priority, PrioritySet: e.PrioritySet}
+		}
+		return rows.Err()
+	}()
 	if err != nil {
 		log.Printf("load state: %v", err)
 		http.Error(w, "could not read priorities", http.StatusInternalServerError)
@@ -343,8 +357,10 @@ func (m *remoteMode) apiPriorities(w http.ResponseWriter, r *http.Request) {
 	writeAPI(w, out)
 }
 
-// wordRe and camelCase match the collector's camel_case: join the letter and
-// digit runs, "Spark / Web App" -> "sparkWebApp".
+// wordRe and camelCase derive the id parts from the project name and type,
+// which every Spark does the same way (a snapshot is sent to Spark by the skill
+// or autospark and the server names it): join the letter and digit runs,
+// "Spark / Web App" -> "sparkWebApp".
 var wordRe = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
 func camelCase(text string) string {

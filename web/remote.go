@@ -1,11 +1,8 @@
 package main
 
 import (
-	"errors"
-	"io/fs"
 	"log"
 	"net/http"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -16,12 +13,11 @@ import (
 // snapshots to it (remote_api.go), tagged with the pushing key's username;
 // people log in with accounts the admin invites (remote_accounts.go).
 type remoteMode struct {
-	s    *server
-	rate *rateLimiter // valid API calls per account
+	s *server
 }
 
 func newRemoteMode(s *server) *remoteMode {
-	m := &remoteMode{s: s, rate: newRateLimiter()}
+	m := &remoteMode{s: s}
 	if s.cfg.URL == nil {
 		log.Printf("SPARK_URL is not set: any host name is accepted, and invite links and the cross-site check follow the request's Host header. Set it before exposing this remote to the Internet")
 	}
@@ -39,9 +35,9 @@ func newRemoteMode(s *server) *remoteMode {
 func warnMaxProjects(n int) {
 	switch {
 	case n == 0:
-		log.Printf("%s: projects per account are not limited", remoteSettingsFile)
+		log.Printf("max projects per account is 0: projects per account are not limited")
 	case n > defaultMaxProjects:
-		log.Printf("%s: %d projects per account, more than the recommended %d", remoteSettingsFile, n, defaultMaxProjects)
+		log.Printf("max projects per account is %d, more than the recommended %d", n, defaultMaxProjects)
 	}
 }
 
@@ -101,20 +97,25 @@ func (m *remoteMode) settingsData(r *http.Request, v *account, data map[string]a
 	if err != nil {
 		log.Printf("load accounts: %v", err)
 	}
+	invites, err := readInvites(m.s.store.db)
+	if err != nil {
+		log.Printf("load invites: %v", err)
+	}
 	accounts := append([]*account(nil), d.Accounts...)
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].Username < accounts[j].Username })
 	data["RemoteAdmin"] = true
 	data["AcceptAll"] = m.acceptAll()
 	data["MaxProjects"] = m.maxProjects()
 	data["Accounts"] = accounts
-	data["Invites"] = d.Invites
+	data["Invites"] = invites
 	data["FirstAdmin"] = m.s.cfg.Username
 }
 
-// remoteSettingsFile holds remote-only settings. A remote accepts the types
-// in project_types.json, or every type when accept_all_types is set (types
-// still need a valid name). max_projects_per_account caps each account's
-// files, archived ones included; unset means defaultMaxProjects, 0 no limit.
+// remoteSettingsFile is the old Config file the first-start import reads. The
+// settings are now meta rows. A remote accepts the types in project_types, or
+// every type when accept_all_types is true (types still need a valid name).
+// max_projects_per_account caps each account's files, archived ones included;
+// unset means defaultMaxProjects, 0 no limit.
 const remoteSettingsFile = "remote.json"
 
 const defaultMaxProjects = 50
@@ -126,10 +127,32 @@ type remoteSettings struct {
 
 func (m *remoteMode) settings() remoteSettings {
 	var rs remoteSettings
-	err := readJSON(filepath.Join(configDir(m.s.cfg.Root), remoteSettingsFile), &rs)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		reportInvalid(remoteSettingsFile, err)
+	rows, err := m.s.store.db.Query("SELECT key, value FROM meta WHERE key IN ('accept_all_types', 'max_projects_per_account')")
+	if err != nil {
+		reportInvalid("remote settings", err)
+		return rs
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			reportInvalid("remote settings", err)
+			return remoteSettings{}
+		}
+		switch key {
+		case "accept_all_types":
+			rs.AcceptAllTypes = value == "true"
+		case "max_projects_per_account":
+			if n, err := strconv.Atoi(value); err == nil && n >= 0 {
+				rs.MaxProjects = &n
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		reportInvalid("remote settings", err)
+		return remoteSettings{}
+	}
+	reportInvalid("remote settings", nil)
 	return rs
 }
 
@@ -143,9 +166,7 @@ func (m *remoteMode) maxProjects() int {
 }
 
 func (m *remoteMode) changeAcceptTypes(r *http.Request) error {
-	rs := m.settings()
-	rs.AcceptAllTypes = r.PostFormValue("all") == "on"
-	return writeJSON(filepath.Join(configDir(m.s.cfg.Root), remoteSettingsFile), rs)
+	return setMeta(m.s.store.db, "accept_all_types", strconv.FormatBool(r.PostFormValue("all") == "on"))
 }
 
 func (m *remoteMode) changeMaxProjects(r *http.Request) error {
@@ -153,9 +174,7 @@ func (m *remoteMode) changeMaxProjects(r *http.Request) error {
 	if err != nil || n < 0 || n > 100000 {
 		return userError("Use a whole number of projects, or 0 for no limit.")
 	}
-	rs := m.settings()
-	rs.MaxProjects = &n
-	if err := writeJSON(filepath.Join(configDir(m.s.cfg.Root), remoteSettingsFile), rs); err != nil {
+	if err := setMeta(m.s.store.db, "max_projects_per_account", strconv.Itoa(n)); err != nil {
 		return err
 	}
 	warnMaxProjects(n)

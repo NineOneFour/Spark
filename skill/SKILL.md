@@ -1,6 +1,6 @@
 ---
 name: spark
-description: Generate a fresh spark.md snapshot of the current project so it can be picked back up after days or months away. Use when the user says "Spark, go", asks to run Spark, or is pausing, back-burnering, archiving, or returning to a project.
+description: Generate a fresh snapshot of the current project and send it to Spark so the project can be picked back up after days or months away. Use when the user says "Spark, go", asks to run Spark, or is pausing, back-burnering, archiving, or returning to a project.
 ---
 
 # Spark
@@ -15,7 +15,7 @@ It can also be run when returning to a project whose snapshot is missing or stal
 
 Its purpose is to capture enough context that returning to the project days, weeks, or months later requires very little effort.
 
-The resulting `spark.md` is a snapshot of the project **right now**. It is not a changelog, development journal, task tracker, or permanent project documentation.
+The resulting snapshot is of the project **right now**. It is not a changelog, development journal, task tracker, or permanent project documentation.
 
 ## Invocation
 
@@ -25,25 +25,24 @@ The skill should support simple explicit invocation such as:
 Spark, go.
 ```
 
-When invoked, the skill should inspect the current project and generate a fresh `spark.md`.
+When invoked, the skill should inspect the current project, generate a fresh snapshot, and send it to Spark.
 
 The user should not normally need to explain the project's current state manually. The skill should make a reasonable effort to determine it from existing project context.
 
 ## Fresh Generation
 
-Every invocation produces a new snapshot.
+Every invocation produces a new snapshot, built only from the project's current sources.
 
-If `spark.md` already exists:
+Never use either of these as context:
 
-1. Do not extend it.
-2. Do not append to it.
-3. Do not treat it as authoritative project context.
-4. Replace/delete the existing file.
-5. Generate a completely new `spark.md` from the project's current sources.
+1. An old `spark.md` left in the project folder.
+2. The snapshot Spark has stored for the project.
 
-This requirement exists specifically to prevent `spark.md` from accumulating historical information over time.
+Do not extend, append to, or treat as authoritative anything an earlier run produced, and leave an old `spark.md` alone: do not read, edit, or delete it.
 
-The file describes the present, not the project's history.
+This requirement exists specifically to prevent the snapshot from accumulating historical information over time.
+
+The snapshot describes the present, not the project's history.
 
 ## Context Discovery
 
@@ -97,7 +96,7 @@ Code inspection should answer questions such as:
 - Does documentation appear inconsistent with the implementation?
 - What major development phase does the project appear to have reached?
 
-Generating `spark.md` is not a code review.
+Generating the snapshot is not a code review.
 
 Do not perform a comprehensive audit merely to produce the snapshot.
 
@@ -123,16 +122,16 @@ If a meaningful ambiguity cannot reasonably be resolved from the project, ask th
 
 ## Output
 
-Create `spark.md` in the project root.
+Build the snapshot as Markdown text and send it to Spark; see [Sending](#sending). Never create `spark.md`, or any other file, for it.
 
-The file must follow [format.md](format.md) exactly, using [template.md](template.md) as the skeleton: front matter fields, the controlled `project_type` values, section order, item structure, and length guidance all live there. Do not restate or reinterpret them here.
+The snapshot must follow [format.md](format.md) exactly, using [template.md](template.md) as the skeleton: front matter fields, the controlled `project_type` values, section order, item structure, and length guidance all live there. Do not restate or reinterpret them here.
 
 Skill-specific rules on top of the format:
 
 - Write for someone returning after several months who needs to remember: *what is this, where did I leave it, and what do I need to think about next?*
 - Several related implementation tasks should collapse into one high-level Remaining Work item.
 - Do not ask for or write a priority. The user sets it in the web application.
-- Read the allowed `project_type` names from `Config/project_types.json` in SparkRoot first. This skill folder is usually a symlink to `SparkRoot/Skill`, so resolve its real path (for example `realpath ~/.claude/skills/spark`) and read `../Config/project_types.json` from there. Infer one when the context makes it reasonably clear. If not, ask the user. Never invent a new value.
+- Get the allowed `project_type` names first by running `spark_client.py types`, which prints one per line (see [Sending](#sending) for where it lives). Infer one when the context makes it reasonably clear. If not, ask the user. Never invent a new value.
 
 ## Snapshot Date
 
@@ -144,7 +143,7 @@ Do not derive this value from:
 
 - Git
 - Filesystem modification timestamps
-- Existing `spark.md`
+- An old `spark.md` or the stored snapshot
 - Commit history
 
 The Markdown value itself is authoritative.
@@ -155,13 +154,35 @@ Spark does not require Git information.
 
 Do not use commit SHAs or Git timestamps as Spark state.
 
-Do not add Git metadata to `spark.md`.
+Do not add Git metadata to the snapshot.
 
 Project state should be determined from Mex, documentation, planning material, and the current codebase.
 
 ## Length Check
 
-After generating the file, count non-blank lines. If it exceeds the 200-line ceiling in [format.md](format.md), rewrite it more concisely and check again. Reduce detail rather than dropping project-state information.
+After generating the snapshot, count non-blank lines. If it exceeds the 200-line ceiling in [format.md](format.md), rewrite it more concisely and check again. Reduce detail rather than dropping project-state information.
+
+## Sending
+
+Send the snapshot with `spark_client.py post`. The helper sits in SparkRoot, which holds the connection details; this skill folder is usually a symlink to `SparkRoot/Skill`, so resolve its real path (for example `realpath ~/.claude/skills/spark` prints `<SparkRoot>/Skill`); SparkRoot is the folder above it. The same helper runs `types`. A prompt that gives exact commands, as an unattended run does, overrides this: use those commands as written.
+
+Run it from the project root, with the snapshot on standard input. Quote the heredoc delimiter so nothing in the snapshot is expanded:
+
+```text
+python3 '<SparkRoot>/spark_client.py' post <<'EOF'
+<the snapshot>
+EOF
+```
+
+The helper sends the snapshot to Spark with the project's folder path, which is its current directory, and prints the snapshot's id on success. Spark's key stays inside the helper: never read, print, or ask for `connection.json`.
+
+If Spark rejects the snapshot (the error says `snapshot rejected` and why), fix the cause and send once more. On any other error, or a second rejection:
+
+1. Report the error line to the user.
+2. Print the whole snapshot in the chat, so it is not lost.
+3. Give the resend command, with real paths, for the user to run once Spark is back: they save the printed snapshot to a file, then run `python3 '<SparkRoot>/spark_client.py' post --path '<project root>' < <file>`.
+
+Do not save the snapshot to a file yourself.
 
 ## Guiding Principle
 
@@ -171,7 +192,7 @@ Spark should answer:
 
 It should answer that question quickly.
 
-When deciding whether information belongs in `spark.md`, prefer information that helps someone resume work over information that merely documents what happened.
+When deciding whether information belongs in the snapshot, prefer information that helps someone resume work over information that merely documents what happened.
 
 Keep the snapshot current, concise, high-level, and disposable.
 

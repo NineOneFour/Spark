@@ -6,7 +6,7 @@
 
 This document defines its structure. The Spark Handoff skill writes the file; people read it. No program parses it.
 
-`handoff.md` is separate from `spark.md`. Nothing in the Spark format applies here, and nothing here changes `spark.md`.
+`handoff.md` is separate from the Spark snapshot. Nothing in the Spark format applies here, and nothing here changes the snapshot.
 
 ## File Location
 
@@ -14,7 +14,7 @@ This document defines its structure. The Spark Handoff skill writes the file; pe
 <project-root>/handoff.md
 ```
 
-It sits next to `spark.md` and stays in the repo.
+It sits in the project root and stays in the repo.
 
 ## Opening
 
@@ -52,7 +52,7 @@ All seven are always present. If a section has nothing to say, say so in one sen
 
 ## Sections Written from the Repo
 
-What it is, How to run it, How it's built, Current state, and Key decisions are written from the repo: Mex, documentation, planning notes, code, `spark.md` if present, and Git commit messages.
+What it is, How to run it, How it's built, Current state, and Key decisions are written from the repo: Mex, documentation, planning notes, code, the Spark snapshot if Spark has one, and Git commit messages.
 
 They are rewritten fresh on every run.
 
@@ -70,7 +70,7 @@ The main parts, how they fit together, and where each lives in the repo. Enough 
 
 ### Current state
 
-What works, what is partly built, and what is missing. If `spark.md` exists, use it as input, but check it against the repo.
+What works, what is partly built, and what is missing. If Spark has a snapshot for the project, use it as input, but check it against the repo.
 
 ### Key decisions
 

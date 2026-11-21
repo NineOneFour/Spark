@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"os"
 	"testing"
 	"time"
 )
@@ -59,27 +58,12 @@ func TestRateLimiter(t *testing.T) {
 // apiRemote is a remote with one account, sam, and sam's API key.
 func apiRemote(t *testing.T, cfg config) (*remoteMode, http.Handler, string) {
 	t.Helper()
-	root := t.TempDir()
-	if err := ensureSettings(root); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(root+"/Projects", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cfg.Root, cfg.Mode, cfg.Username, cfg.Password, cfg.SessionIdle = root, "remote", "admin", "admin-password-long", time.Hour
-	s := &server{cfg: cfg, tmpl: parseTemplates(), csrf: newCSRFToken()}
-	var err error
-	if s.auth, err = newAuth(cfg); err != nil {
-		t.Fatal(err)
-	}
+	s := newTestServer(t, "remote")
+	cfg.Root, cfg.Mode, cfg.SessionIdle = s.cfg.Root, "remote", time.Hour
+	s.cfg = cfg
+	withLogin(t, s, "admin", "admin-password-long")
 	key := "spk_test"
-	err = s.auth.update(func(d *accountsData) (bool, error) {
-		d.Accounts = append(d.Accounts, &account{Username: "sam", Keys: []apiKey{{Name: "laptop", Hash: tokenHash(key), Created: time.Now()}}})
-		return true, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	insertAccount(t, s, "sam", apiKey{Name: "laptop", Hash: tokenHash(key), Created: time.Now()})
 	m := newRemoteMode(s)
 	s.mode = m
 	mux := http.NewServeMux()
@@ -149,8 +133,7 @@ func TestAPILimits(t *testing.T) {
 	}
 
 	// Project cap: a new project over it is refused, an update isn't.
-	two := 2
-	if err := writeJSON(configDir(m.s.cfg.Root)+"/"+remoteSettingsFile, remoteSettings{MaxProjects: &two}); err != nil {
+	if err := setMeta(m.s.store.db, "max_projects_per_account", "2"); err != nil {
 		t.Fatal(err)
 	}
 	for n := 1; n <= 2; n++ {

@@ -2,13 +2,11 @@ package main
 
 import (
 	"crypto/subtle"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,29 +37,39 @@ func (m *remoteMode) changeInvites(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.PostFormValue("username"))
 	action := r.PostFormValue("action")
 	var token string
-	err := s.auth.update(func(d *accountsData) (bool, error) {
+	err := s.store.tx(func(tx *sql.Tx) error {
 		// One invite per username: a new one replaces the old link.
-		d.Invites = slices.DeleteFunc(d.Invites, func(inv *invite) bool {
-			return inv.Username == username || time.Now().After(inv.Expires)
-		})
+		invites, err := readInvites(tx)
+		if err != nil {
+			return err
+		}
+		for _, inv := range invites {
+			if inv.Username == username || time.Now().After(inv.Expires) {
+				if _, err := tx.Exec("DELETE FROM invites WHERE username = ?", inv.Username); err != nil {
+					return err
+				}
+			}
+		}
 		switch action {
 		case "create":
 			if !usernameRe.MatchString(username) {
-				return false, userError("A username uses lowercase letters and digits, with words joined by hyphens, like sam or sam-lee.")
+				return userError("A username uses lowercase letters and digits, with words joined by hyphens, like sam or sam-lee.")
 			}
 			if strings.HasPrefix(username, removedPrefix) {
-				return false, userError(fmt.Sprintf("Usernames starting with %s are kept for the files of removed people.", removedPrefix))
+				return userError(fmt.Sprintf("Usernames starting with %s are kept for the files of removed people.", removedPrefix))
 			}
-			if d.find(username) != nil {
-				return false, userError(fmt.Sprintf("%s already has an account.", username))
+			if ok, err := accountExists(tx, username); err != nil {
+				return err
+			} else if ok {
+				return userError(fmt.Sprintf("%s already has an account.", username))
 			}
 			token = randomToken(32)
-			d.Invites = append(d.Invites, &invite{Username: username, Hash: tokenHash(token), Expires: time.Now().UTC().Add(inviteLength)})
+			_, err = tx.Exec("INSERT INTO invites (username, hash, expires) VALUES (?, ?, ?)", username, tokenHash(token), timeText(time.Now().Add(inviteLength)))
+			return err
 		case "revoke":
-		default:
-			return false, userError("Unknown action.")
+			return nil
 		}
-		return true, nil
+		return userError("Unknown action.")
 	})
 	var userErr userError
 	switch {
@@ -94,12 +102,17 @@ func (m *remoteMode) changeAccounts(r *http.Request) error {
 	if username == m.s.cfg.Username {
 		return userError(fmt.Sprintf("%s is the admin set by SPARK_USERNAME, so it can't be removed here.", username))
 	}
+	// Deleting the account takes its API keys and sessions with it (ON DELETE
+	// CASCADE).
 	removed := false
-	err := m.s.auth.update(func(d *accountsData) (bool, error) {
-		n := len(d.Accounts)
-		d.Accounts = slices.DeleteFunc(d.Accounts, func(a *account) bool { return a.Username == username })
-		removed = len(d.Accounts) != n
-		return removed, nil
+	err := m.s.store.tx(func(tx *sql.Tx) error {
+		res, err := tx.Exec("DELETE FROM accounts WHERE username = ?", username)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		removed = n > 0
+		return err
 	})
 	if err != nil || !removed {
 		return err
@@ -108,7 +121,7 @@ func (m *remoteMode) changeAccounts(r *http.Request) error {
 	if err := m.s.auth.sessions.endAll(username, ""); err != nil {
 		log.Printf("end sessions of %s: %v", username, err)
 	}
-	if err := m.s.auth.lock.forget(username); err != nil {
+	if err := m.s.lock.forget(username); err != nil {
 		log.Printf("clear lockout of %s: %v", username, err)
 	}
 	return m.retire(username)
@@ -123,67 +136,71 @@ const (
 	retiredArchiveAfter = 30 * 24 * time.Hour
 )
 
-// retire renames a removed account's files from username__… to
+// retire renames a removed account's snapshots from username__… to
 // deleted-username__… (deleted-username-2__… if that was used by an earlier
 // removal), so they aren't lost and a new account with the same username
-// starts clean. Their state moves with them, set to archive in 30 days.
+// starts clean. Their state moves with them, set to archive in 30 days. The
+// rename is one transaction: all of the account's snapshots move, or none.
 func (m *remoteMode) retire(username string) error {
-	dir := filepath.Join(m.s.cfg.Root, "Projects")
 	from := username + "__"
-	var firstErr error
-	err := m.s.updateState(func(st map[string]*fileState) (bool, error) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return false, err
-		}
-		taken := func(owner string) bool {
+	return m.s.store.tx(func(tx *sql.Tx) error {
+		taken := func(owner string) (bool, error) {
 			prefix := owner + "__"
-			for id := range st {
-				if strings.HasPrefix(id, prefix) {
-					return true
-				}
-			}
-			return slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.HasPrefix(e.Name(), prefix) })
+			var n int
+			err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM snapshots WHERE substr(id, 1, ?1) = ?2)
+				+ (SELECT COUNT(*) FROM file_state WHERE substr(id, 1, ?1) = ?2)`, len(prefix), prefix).Scan(&n)
+			return n > 0, err
 		}
 		to := removedPrefix + username
-		for n := 2; taken(to); n++ {
+		for n := 2; ; n++ {
+			used, err := taken(to)
+			if err != nil {
+				return err
+			}
+			if !used {
+				break
+			}
 			to = fmt.Sprintf("%s%s-%d", removedPrefix, username, n)
 		}
 
-		archiveAt := time.Now().UTC().Add(retiredArchiveAfter)
-		move := func(rest string) {
-			e := st[from+rest]
-			if e == nil {
-				return
-			}
-			delete(st, from+rest)
-			if !e.Archived {
-				e.ArchiveAt = &archiveAt
-			}
-			st[to+"__"+rest] = e
+		rows, err := tx.Query("SELECT id FROM snapshots WHERE substr(id, 1, ?) = ? ORDER BY id", len(from), from)
+		if err != nil {
+			return err
 		}
-		changed := false
-		for _, e := range entries {
-			rest, ok := strings.CutPrefix(e.Name(), from)
-			if !ok || !strings.HasSuffix(rest, ".md") {
-				continue
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
 			}
-			if err := os.Rename(filepath.Join(dir, e.Name()), filepath.Join(dir, to+"__"+rest)); err != nil {
-				log.Printf("retire %s: %v", e.Name(), err)
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			move(strings.TrimSuffix(rest, ".md"))
-			changed = true
+			ids = append(ids, id)
 		}
-		return changed, nil
+		err = rows.Err()
+		rows.Close() // before the updates: the transaction has one connection
+		if err != nil {
+			return err
+		}
+
+		archiveAt := timeText(time.Now().Add(retiredArchiveAfter))
+		for _, id := range ids {
+			newID := to + "__" + strings.TrimPrefix(id, from)
+			if _, err := tx.Exec("UPDATE snapshots SET id = ?, owner = ? WHERE id = ?", newID, to, id); err != nil {
+				return err
+			}
+			// A file that was not archived yet archives itself in 30 days.
+			if _, err := tx.Exec("UPDATE file_state SET id = ?1, archive_at = CASE WHEN archived = 0 THEN ?2 ELSE archive_at END WHERE id = ?3", newID, archiveAt, id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE sync_records SET id = ? WHERE id = ?", newID, id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE paths SET id = ? WHERE id = ?", newID, id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	return firstErr
 }
 
 func (m *remoteMode) account(w http.ResponseWriter, r *http.Request) {
@@ -216,31 +233,32 @@ func (m *remoteMode) changeKeys(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PostFormValue("name"))
 	action := r.PostFormValue("action")
 	var key string
-	err := m.s.auth.update(func(d *accountsData) (bool, error) {
-		acct := d.find(v.Username)
-		if acct == nil {
-			return false, userError("Your account no longer exists.")
+	err := m.s.store.tx(func(tx *sql.Tx) error {
+		if ok, err := accountExists(tx, v.Username); err != nil {
+			return err
+		} else if !ok {
+			return userError("Your account no longer exists.")
 		}
-		i := slices.IndexFunc(acct.Keys, func(k apiKey) bool { return k.Name == name })
+		var named int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM api_keys WHERE username = ? AND name = ?", v.Username, name).Scan(&named); err != nil {
+			return err
+		}
 		switch action {
 		case "create":
 			if name == "" || utf8.RuneCountInString(name) > maxKeyNameLength {
-				return false, userError(fmt.Sprintf("Name the key after the machine it's for, in up to %d characters.", maxKeyNameLength))
+				return userError(fmt.Sprintf("Name the key after the machine it's for, in up to %d characters.", maxKeyNameLength))
 			}
-			if i >= 0 {
-				return false, userError(fmt.Sprintf("You already have a key named %s.", name))
+			if named > 0 {
+				return userError(fmt.Sprintf("You already have a key named %s.", name))
 			}
 			key = "spk_" + randomToken(32)
-			acct.Keys = append(acct.Keys, apiKey{Name: name, Hash: tokenHash(key), Created: time.Now().UTC()})
+			_, err := tx.Exec("INSERT INTO api_keys (username, name, hash, created) VALUES (?, ?, ?, ?)", v.Username, name, tokenHash(key), timeText(time.Now()))
+			return err
 		case "revoke":
-			if i < 0 {
-				return false, nil
-			}
-			acct.Keys = slices.Delete(acct.Keys, i, i+1)
-		default:
-			return false, userError("Unknown action.")
+			_, err := tx.Exec("DELETE FROM api_keys WHERE username = ? AND name = ?", v.Username, name)
+			return err
 		}
-		return true, nil
+		return userError("Unknown action.")
 	})
 	// The viewer was loaded before the change; show the account as saved.
 	if d, lerr := m.s.auth.load(); lerr == nil {
@@ -287,7 +305,7 @@ func (m *remoteMode) changePassword(w http.ResponseWriter, r *http.Request) {
 		m.renderAccount(w, r, http.StatusBadRequest, "The two new passwords don't match.", nil)
 		return
 	}
-	verdict, err := s.auth.lock.begin(v.Username, true)
+	verdict, err := s.lock.begin(v.Username, true)
 	if err != nil {
 		log.Printf("load lockouts: %v", err)
 		m.renderAccount(w, r, http.StatusInternalServerError, "Could not change the password. Check the server log.", nil)
@@ -306,7 +324,7 @@ func (m *remoteMode) changePassword(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		acct = s.auth.checkCredentials(d, v.Username, current)
 	}
-	e, lerr := s.auth.lock.end(s.cfg, v.Username, true, acct != nil)
+	e, lerr := s.lock.end(s.cfg, v.Username, true, acct != nil)
 	if lerr != nil {
 		log.Printf("save lockouts: %v", lerr)
 	}
@@ -328,12 +346,17 @@ func (m *remoteMode) changePassword(w http.ResponseWriter, r *http.Request) {
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
 	if err == nil {
-		err = s.auth.update(func(d *accountsData) (bool, error) {
-			if acct = d.find(v.Username); acct == nil {
-				return false, userError("Your account no longer exists.")
+		err = s.store.tx(func(tx *sql.Tx) error {
+			var err error
+			if acct, err = getAccount(tx, v.Username); err != nil {
+				return err
+			}
+			if acct == nil {
+				return userError("Your account no longer exists.")
 			}
 			acct.Password = string(hash)
-			return true, nil
+			_, err = tx.Exec("UPDATE accounts SET password = ? WHERE username = ?", acct.Password, v.Username)
+			return err
 		})
 	}
 	if err == nil {
@@ -367,13 +390,13 @@ func (m *remoteMode) logoutEverywhere(w http.ResponseWriter, r *http.Request) {
 
 // findInvite returns the unexpired invite for a link's token, or nil.
 func (m *remoteMode) findInvite(token string) *invite {
-	d, err := m.s.auth.load()
+	invites, err := readInvites(m.s.store.db)
 	if err != nil {
-		log.Printf("load accounts: %v", err)
+		log.Printf("load invites: %v", err)
 		return nil
 	}
 	hash := tokenHash(token)
-	for _, inv := range d.Invites {
+	for _, inv := range invites {
 		if subtle.ConstantTimeCompare([]byte(inv.Hash), []byte(hash)) == 1 && time.Now().Before(inv.Expires) {
 			return inv
 		}
@@ -419,18 +442,26 @@ func (m *remoteMode) acceptInvite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var acct *account
-	err = m.s.auth.update(func(d *accountsData) (bool, error) {
-		i := slices.IndexFunc(d.Invites, func(x *invite) bool { return x.Hash == inv.Hash })
-		if i < 0 {
-			return false, userError("This invite was just used or revoked.")
+	err = m.s.store.tx(func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM invites WHERE hash = ?", inv.Hash).Scan(&n); err != nil {
+			return err
 		}
-		if d.find(inv.Username) != nil {
-			return false, userError(fmt.Sprintf("%s already has an account.", inv.Username))
+		if n == 0 {
+			return userError("This invite was just used or revoked.")
 		}
-		d.Invites = slices.Delete(d.Invites, i, i+1)
+		if ok, err := accountExists(tx, inv.Username); err != nil {
+			return err
+		} else if ok {
+			return userError(fmt.Sprintf("%s already has an account.", inv.Username))
+		}
+		// The invite is used up in the same transaction that makes the account.
+		if _, err := tx.Exec("DELETE FROM invites WHERE hash = ?", inv.Hash); err != nil {
+			return err
+		}
 		acct = &account{Username: inv.Username, Password: string(hash)}
-		d.Accounts = append(d.Accounts, acct)
-		return true, nil
+		_, err := tx.Exec("INSERT INTO accounts (username, password, admin) VALUES (?, ?, 0)", acct.Username, acct.Password)
+		return err
 	})
 	var userErr userError
 	if errors.As(err, &userErr) {

@@ -13,11 +13,11 @@
 #      without a registry path is never pulled.
 #   3. links ~/.claude/skills/spark to SparkRoot/Skill, and
 #      ~/.claude/skills/spark-handoff to SparkRoot/HandoffSkill
-#   4. asks which folder holds your projects, when no scan root is set yet
-#   5. adds a cron line that runs the collector every 15 minutes, and runs it
-#      once now so the cards are there straight away; and, when claude is
-#      installed, one that runs autospark.py nightly: the skill in every
-#      project with commits newer than its spark.md
+#   4. asks which folder holds your projects, when Spark has no scan root yet
+#      (it asks the running Spark, through spark_client.py)
+#   5. removes the old collector cron line, and, when claude is installed,
+#      adds one that runs autospark.py nightly: the skill in every project
+#      with commits newer than its spark.md
 #
 # Rerun it to upgrade: it pulls the latest image. Options come
 # from the existing container, so a plain rerun keeps them and flags change
@@ -60,7 +60,7 @@ esac
 
 PYTHON=$(command -v python3 || true)
 if [ -z "$PYTHON" ]; then
-  echo "error: python3 is not installed; the collector needs it." >&2
+  echo "error: python3 is not installed; autospark and the skills need it." >&2
   exit 1
 fi
 
@@ -98,9 +98,37 @@ schedule() { # schedule <name> <when> <cron line> <pattern for an old line>
   echo "cron: $1 runs $2, log in $root/$1.log"
 }
 
-# Asks for the folder that holds your projects and writes it as the one scan
-# root. It is stored as typed (~ included), like the Settings page does; the
-# collector expands ~ on the host.
+# Removes a Spark line this version no longer schedules, matched the way
+# schedule matches an old line.
+unschedule() { # unschedule <name> <pattern for the line>
+  command -v crontab >/dev/null 2>&1 || return 0
+  current=$(crontab -l 2>/dev/null || true)
+  old=$(printf '%s\n' "$current" | grep -e "$2" || true)
+  [ -n "$old" ] || return 0
+  { printf '%s\n' "$current" | grep -v -e "$2" || true; } | crontab -
+  echo "cron: removed the old $1 line, which this version no longer uses:"
+  echo "  $old"
+}
+
+# Reads the scan roots from the running Spark into roots_out. Spark may still
+# be starting (or, with --host-only, not running), so it retries for a while.
+fetch_scan_roots() {
+  tries=0
+  while ! roots_out=$("$PYTHON" "$root/spark_client.py" scan-roots 2>/dev/null); do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 15 ]; then
+      return 1
+    fi
+    if [ "$tries" -eq 1 ]; then
+      echo "scan roots: waiting for Spark to answer..."
+    fi
+    sleep 1
+  done
+}
+
+# Asks for the folder that holds your projects and gives it to Spark as the
+# first scan root. It is sent as typed (~ included), like the Settings page
+# stores it.
 ask_scan_root() {
   default=
   [ -d "$HOME/Projects" ] && default="~/Projects"
@@ -131,16 +159,11 @@ ask_scan_root() {
     fi
     break
   done
-  "$PYTHON" - "$roots_file" "$dir" <<'EOF'
-import json, os, sys, tempfile
-path, root = sys.argv[1], sys.argv[2]
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".scan_roots.json.", suffix=".tmp")
-with os.fdopen(fd, "w") as f:
-    json.dump([root], f, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
-EOF
-  echo "scan roots: $dir"
+  if "$PYTHON" "$root/spark_client.py" add-scan-root "$dir"; then
+    echo "scan roots: $dir"
+  else
+    echo "scan roots: Spark did not take $dir; add your project folders under Settings"
+  fi
 }
 
 host_steps() {
@@ -149,12 +172,13 @@ host_steps() {
   link_skill spark Skill
   link_skill spark-handoff HandoffSkill
 
-  # 4. Scan root. Asked only on a terminal and only while none is set, so a
-  # rerun never asks again; more are added under Settings.
-  roots_file="$root/Config/scan_roots.json"
-  if [ ! -f "$roots_file" ]; then
-    echo "scan roots: $roots_file not found; add your project folders under Settings"
-  elif "$PYTHON" -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])) else 1)' "$roots_file"; then
+  # 4. Scan root. Spark holds them, so this needs the running Spark. Asked
+  # only on a terminal and only while none is set, so a rerun never asks
+  # again; more are added under Settings.
+  if ! fetch_scan_roots; then
+    err=$("$PYTHON" "$root/spark_client.py" scan-roots 2>&1 >/dev/null || true)
+    echo "scan roots: could not read them from Spark (${err:-no answer}); add your project folders under Settings, or rerun this once Spark is up"
+  elif [ -n "$roots_out" ]; then
     echo "scan roots: already set; change them under Settings"
   elif [ ! -t 0 ]; then
     echo "scan roots: none set; add your project folders under Settings"
@@ -162,11 +186,10 @@ host_steps() {
     ask_scan_root
   fi
 
-  # 5. Cron lines. collector.log and autospark.log hold the last run's output only.
-  # Quoted, so a SparkRoot path with spaces still works. cron runs this with sh.
-  schedule collector "every 15 minutes" \
-    "*/15 * * * * '$PYTHON' '$root/collector.py' > '$root/collector.log' 2>&1" \
-    "/collector\.py' > '.*/collector\.log' 2>&1\$"
+  # 5. Cron lines. autospark.log holds the last run's output only. The
+  # collector is gone, so its line is removed. Quoted, so a SparkRoot
+  # path with spaces still works. cron runs this with sh.
+  unschedule collector "/collector\.py' > '.*/collector\.log' 2>&1\$"
 
   # The skill in every project with commits newer than its spark.md, nightly.
   # claude's full path, since cron's PATH rarely has it.
@@ -180,16 +203,9 @@ host_steps() {
       "0 3 * * * '$PYTHON' '$root/autospark.py' '$CLAUDE' > '$root/autospark.log' 2>&1" \
       "/autospark\.py' '.*' > '.*/autospark\.log' 2>&1\$"
   fi
-
-  # The first run, so the cards don't wait for cron.
-  if "$PYTHON" "$root/collector.py" > "$root/collector.log" 2>&1; then
-    echo "collector: $(ls "$root/Projects" 2>/dev/null | grep -c '\.md$') project(s) in $root/Projects"
-  else
-    echo "collector: the first run failed; see $root/collector.log"
-  fi
 }
 
-# A copy of this script inside SparkRoot sits next to collector.py.
+# A copy of this script inside SparkRoot sits next to spark_client.py.
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 if $host_only; then
@@ -198,8 +214,8 @@ if $host_only; then
     exit 2
   fi
   root=${root:-$here}
-  if [ ! -f "$root/collector.py" ] || [ ! -d "$root/Skill" ] || [ ! -d "$root/HandoffSkill" ]; then
-    echo "error: $root has no collector.py, Skill/ or HandoffSkill/. Start the Spark container with this folder mounted first, or pass --root." >&2
+  if [ ! -f "$root/spark_client.py" ] || [ ! -d "$root/Skill" ] || [ ! -d "$root/HandoffSkill" ]; then
+    echo "error: $root has no spark_client.py, Skill/ or HandoffSkill/. Start the Spark container with this folder mounted first, or pass --root." >&2
     exit 1
   fi
   root=$(cd "$root" && pwd -P)
@@ -229,7 +245,7 @@ fi
 if [ -z "$root" ]; then
   if [ -n "$old_root" ]; then
     root=$old_root
-  elif [ -f "$here/collector.py" ]; then
+  elif [ -f "$here/spark_client.py" ]; then
     root=$here
   else
     root="$HOME/Documents/Spark"
@@ -278,6 +294,10 @@ if [ -n "$login_env" ]; then
   want_env="$want_env
 $login_env"
 fi
+# The URL the host's skill uses to reach Spark: the published host port.
+want_env=$(printf '%s\n' "$want_env" | grep -v '^SPARK_LOCAL_URL=' || true)
+want_env="$want_env
+SPARK_LOCAL_URL=http://localhost:$port"
 sorted() { printf '%s\n' "$1" | grep -v '^$' | sort; }
 
 reason=
@@ -295,7 +315,7 @@ else
   elif [ "$old_port" != "$port" ]; then
     reason="port changed from $old_port"
   elif [ "$(sorted "$old_env")" != "$(sorted "$want_env")" ]; then
-    reason="login changed"
+    reason="its environment changed"
   fi
 fi
 

@@ -19,10 +19,11 @@ import (
 	"time"
 )
 
-// demo is a valid spark.md. The comment on the project line must not reach
-// the filename: the remote checks a pushed id against its own YAML parse.
+// demo is a valid snapshot. The comment on the project line must not reach the
+// id: Spark derives it from its own YAML parse, and the remote checks a pushed
+// id against it.
 const demo = `---
-project: "E2E Demo" # a comment the collector must drop
+project: "E2E Demo" # a comment that must not reach the id
 description: A project the end-to-end tests push around.
 last_updated: 2026-10-01T09:00:00-04:00
 project_type: side-project
@@ -38,7 +39,7 @@ Pushed by the e2e suite.
 `
 
 const (
-	demoID   = "e2eDemo__sideProject" // what the collector names demo
+	demoID   = "e2eDemo__sideProject" // what a local derives for demo
 	demoPage = "/p/" + demoID
 	samDemo  = "sam__" + demoID // demo as pushed to a remote by sam
 )
@@ -72,23 +73,45 @@ func join(t *testing.T, remote *spark) (*client, string) {
 	return sam, key
 }
 
-// collect puts snapshot in a project folder under a new scan root, adds the
-// scan root on local's settings page, and runs the collector once, as cron
-// would.
-func collect(t *testing.T, local *spark, me *client, snapshot string) {
+// post sends snapshot to local the way the Spark skill does: spark_client.py
+// post, run from the project's folder, which reads SparkRoot/connection.json
+// that local wrote. It returns the folder and the id the client printed.
+func post(t *testing.T, local *spark, snapshot string) (folder, id string) {
 	t.Helper()
-	scanRoot := t.TempDir()
-	project := filepath.Join(scanRoot, "demo")
-	if err := os.MkdirAll(project, 0o755); err != nil {
+	folder = filepath.Join(t.TempDir(), "demo")
+	if err := os.MkdirAll(folder, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(project, "spark.md"), []byte(snapshot), 0o644); err != nil {
-		t.Fatal(err)
+	return folder, sparkClient(t, local, folder, snapshot, "post")
+}
+
+// sparkClient runs spark_client.py from dir, with stdin as input, and returns its
+// output without the final newline.
+func sparkClient(t *testing.T, local *spark, dir, stdin string, args ...string) string {
+	t.Helper()
+	out, code := runClient(t, local, dir, stdin, args...)
+	if code != 0 {
+		t.Fatalf("spark_client.py %s: exit %d\n%s", strings.Join(args, " "), code, out)
 	}
-	expect(t, me.submit("/settings", "/settings/scan-roots", url.Values{"path": {scanRoot}, "action": {"add"}}), http.StatusSeeOther, "add scan root")
-	if out, err := exec.Command("python3", filepath.Join(local.root, "collector.py")).CombinedOutput(); err != nil {
-		t.Fatalf("collector: %v\n%s", err, out)
+	return strings.TrimSuffix(out, "\n")
+}
+
+// runClient is sparkClient without the check; it returns the exit code too.
+func runClient(t *testing.T, local *spark, dir, stdin string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command("python3", append([]string{filepath.Join(local.root, "spark_client.py")}, args...)...)
+	cmd.Dir = dir
+	cmd.Stdin = strings.NewReader(stdin)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return out.String(), exit.ExitCode()
 	}
+	if err != nil {
+		t.Fatalf("spark_client.py: %v", err)
+	}
+	return out.String(), 0
 }
 
 // addRemote adds a remote on local's settings page and ticks side-project.
@@ -114,9 +137,9 @@ func newTeam(t *testing.T) *team {
 	sam, key := join(t, remote)
 	local := startSpark(t, "local")
 	me := local.client()
-	collect(t, local, me, demo)
+	post(t, local, demo)
 	addRemote(t, me, "work", remote, key)
-	waitFor(t, "push to the remote", func() error { return fileExists(remote.root, "Projects/"+samDemo+".md") })
+	waitFor(t, "push to the remote", func() error { return snapshotRow(t, remote.root, samDemo) })
 	return &team{remote, local, sam, me}
 }
 
@@ -156,20 +179,43 @@ func send(t *testing.T, remote *spark, key, id, content string) apiReply {
 	return apiReply{resp.StatusCode, string(data), resp.Header.Get("Retry-After")}
 }
 
-func TestCollectorMakesCard(t *testing.T) {
+// The host's path in: spark_client.py posts a snapshot, a card appears, the
+// project page offers the stored bytes, and the client can read them back by
+// folder.
+func TestClientMakesCard(t *testing.T) {
 	local := startSpark(t, "local")
 	me := local.client()
-	collect(t, local, me, demo)
-
-	if err := fileExists(local.root, "Projects/"+demoID+".md"); err != nil {
-		t.Fatal(err)
+	folder, id := post(t, local, demo)
+	if id != demoID {
+		t.Fatalf("spark_client.py post printed %q, want %q", id, demoID)
 	}
+
 	r := me.get("/")
 	expect(t, r, http.StatusOK, "landing page")
 	contains(t, r, "E2E Demo", "landing page")
 	r = me.get(demoPage)
 	expect(t, r, http.StatusOK, "project page")
 	contains(t, r, "Pushed by the e2e suite.", "project page")
+	contains(t, r, demoPage+"/spark.md", "project page download link")
+
+	r = me.get(demoPage + "/spark.md")
+	expect(t, r, http.StatusOK, "download")
+	if r.body != demo {
+		t.Errorf("the download differs from what was posted:\n%q", r.body)
+	}
+	if got := sparkClient(t, local, folder, "", "get"); got != strings.TrimSuffix(demo, "\n") {
+		t.Errorf("spark_client.py get differs from what was posted:\n%q", got)
+	}
+	if out, code := runClient(t, local, t.TempDir(), "", "get"); code != 3 {
+		t.Errorf("get for an unknown folder: exit %d, want 3\n%s", code, out)
+	}
+
+	// Scan roots are added in Settings or by the client, and both see them.
+	scanRoot := t.TempDir()
+	expect(t, me.submit("/settings", "/settings/scan-roots", url.Values{"path": {scanRoot}, "action": {"add"}}), http.StatusSeeOther, "add scan root")
+	if got := sparkClient(t, local, folder, "", "scan-roots"); got != scanRoot {
+		t.Errorf("spark_client.py scan-roots printed %q, want %q", got, scanRoot)
+	}
 }
 
 func TestImageFillsSparkRoot(t *testing.T) {
@@ -177,10 +223,13 @@ func TestImageFillsSparkRoot(t *testing.T) {
 		t.Skip("only the image has an entrypoint")
 	}
 	s := startSpark(t, "local")
-	for _, f := range []string{"collector.py", "setup.sh", "INSTALL.md", "Skill/SKILL.md", "Skill/format.md", "Skill/template.md", "HandoffSkill/SKILL.md", "HandoffSkill/format.md", "HandoffSkill/template.md", "Config/project_types.json"} {
+	for _, f := range []string{"spark_client.py", "autospark.py", "setup.sh", "INSTALL.md", "Skill/SKILL.md", "Skill/format.md", "Skill/template.md", "HandoffSkill/SKILL.md", "HandoffSkill/format.md", "HandoffSkill/template.md", "spark.db", "connection.json"} {
 		if err := fileExists(s.root, f); err != nil {
 			t.Error(err)
 		}
+	}
+	if fileExists(s.root, "collector.py") == nil {
+		t.Error("collector.py is still in SparkRoot")
 	}
 }
 
@@ -198,7 +247,7 @@ func TestPushAndPull(t *testing.T) {
 	expect(t, r, http.StatusSeeOther, "set priority on the remote")
 	tm.local.restart()
 	waitFor(t, "pull the priority", func() error {
-		st, err := readState(tm.local.root)
+		st, err := readState(t, tm.local.root)
 		if err != nil {
 			return err
 		}
@@ -212,7 +261,7 @@ func TestPushAndPull(t *testing.T) {
 	r = tm.me.submit(demoPage, demoPage+"/state", url.Values{"file": {demoID}, "action": {"archive"}})
 	expect(t, r, http.StatusSeeOther, "archive locally")
 	waitFor(t, "push the archive", func() error {
-		st, err := readState(tm.remote.root)
+		st, err := readState(t, tm.remote.root)
 		if err != nil {
 			return err
 		}
@@ -232,7 +281,7 @@ func TestReaddedRemoteGetsEverything(t *testing.T) {
 	fresh := startRemote(t, "remote2")
 	_, key := join(t, fresh)
 	addRemote(t, tm.me, "work", fresh, key)
-	waitFor(t, "push to the new remote", func() error { return fileExists(fresh.root, "Projects/"+samDemo+".md") })
+	waitFor(t, "push to the new remote", func() error { return snapshotRow(t, fresh.root, samDemo) })
 }
 
 // Push everything again mirrors local to a remote that lost its files:
@@ -244,27 +293,23 @@ func TestPushEverythingAgain(t *testing.T) {
 	r = tm.me.submit(demoPage, demoPage+"/state", url.Values{"file": {demoID}, "action": {"archive"}})
 	expect(t, r, http.StatusSeeOther, "archive locally")
 	waitFor(t, "push the archive", func() error {
-		if st, err := readState(tm.remote.root); err != nil || !st[samDemo].Archived {
+		if st, err := readState(t, tm.remote.root); err != nil || !st[samDemo].Archived {
 			return fmt.Errorf("not archived on the remote yet (%v)", err)
 		}
 		return nil
 	})
 
 	tm.remote.stop()
-	for _, f := range []string{"Projects/" + samDemo + ".md", "Config/state.json"} {
-		if err := os.Remove(filepath.Join(tm.remote.root, f)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	wipe(t, tm.remote.root, samDemo)
 	tm.remote.start()
 
 	r = tm.me.submit("/settings", "/settings/remotes", url.Values{"name": {"work"}, "action": {"resync"}})
 	expect(t, r, http.StatusSeeOther, "push everything again")
 	waitFor(t, "mirror to the wiped remote", func() error {
-		if err := fileExists(tm.remote.root, "Projects/"+samDemo+".md"); err != nil {
+		if err := snapshotRow(t, tm.remote.root, samDemo); err != nil {
 			return err
 		}
-		st, err := readState(tm.remote.root)
+		st, err := readState(t, tm.remote.root)
 		if err != nil {
 			return err
 		}
@@ -281,7 +326,7 @@ func TestUntickWhileRemoteDown(t *testing.T) {
 
 	r := tm.me.submit("/settings", "/settings/remotes", url.Values{"name": {"work"}, "action": {"types"}})
 	expect(t, r, http.StatusSeeOther, "untick with the remote down")
-	rcs, err := readRemotes(tm.local.root)
+	rcs, err := readRemotes(t, tm.local.root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,13 +365,13 @@ func TestRemovedUserFilesRetire(t *testing.T) {
 	remove()
 
 	retired := "deleted-sam__" + demoID
-	if err := fileExists(tm.remote.root, "Projects/"+retired+".md"); err != nil {
+	if err := snapshotRow(t, tm.remote.root, retired); err != nil {
 		t.Fatal(err)
 	}
-	if fileExists(tm.remote.root, "Projects/"+samDemo+".md") == nil {
+	if snapshotRow(t, tm.remote.root, samDemo) == nil {
 		t.Fatal("sam's file is still under sam")
 	}
-	st, err := readState(tm.remote.root)
+	st, err := readState(t, tm.remote.root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +385,7 @@ func TestRemovedUserFilesRetire(t *testing.T) {
 	// Thirty days on, the next page load archives it.
 	setArchiveAt(t, tm.remote.root, retired, "2000-01-01T00:00:00Z")
 	expect(t, admin.get(demoPage), http.StatusNotFound, "card after 30 days")
-	if st, _ := readState(tm.remote.root); !st[retired].Archived {
+	if st, _ := readState(t, tm.remote.root); !st[retired].Archived {
 		t.Fatal("retired file was not archived after 30 days")
 	}
 
@@ -352,7 +397,7 @@ func TestRemovedUserFilesRetire(t *testing.T) {
 		t.Fatalf("new sam's push: got %d", got)
 	}
 	remove()
-	if err := fileExists(tm.remote.root, "Projects/deleted-sam-2__"+demoID+".md"); err != nil {
+	if err := snapshotRow(t, tm.remote.root, "deleted-sam-2__"+demoID); err != nil {
 		t.Fatal(err)
 	}
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fill SparkRoot from the image, then run the web app.
 #
-# collector.py, autospark.py, setup.sh, INSTALL.md, Skill/ and HandoffSkill/ are overwritten on every
+# spark_client.py, autospark.py, setup.sh, INSTALL.md, Skill/ and HandoffSkill/ are overwritten on every
 # start, so pulling a new image updates them. Config/ and Projects/ are never
 # touched here; the web app creates missing Config/ defaults itself.
 set -eu
@@ -17,14 +17,16 @@ if ! [ -w "$ROOT" ]; then
   exit 1
 fi
 
-# Copy then rename, so the host never runs a half-written collector.py.
+# Copy then rename, so the host never runs a half-written spark_client.py.
 put() {
   tmp="$ROOT/$(dirname "$1")/.$(basename "$1").tmp"
   cp "$SHARE/$1" "$tmp"
   mv -f "$tmp" "$ROOT/$1"
 }
 
-put collector.py
+# collector.py was replaced by spark_client.py; an older image put the file there.
+rm -f "$ROOT/collector.py"
+put spark_client.py
 put autospark.py
 put setup.sh
 put INSTALL.md

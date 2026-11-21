@@ -1,13 +1,13 @@
 // Command web serves the Spark dashboard: a card per project snapshot, and a
 // readable page for each one. It runs in one of two modes. Local reads the
-// snapshots the collector copies into SparkRoot/Projects and pushes them to
-// remotes; remote receives pushes from many users and shows them together.
+// snapshots stored in SparkRoot/spark.db and pushes them to remotes; remote receives pushes from many users and shows them together.
 // Everything here is shared by both modes; mode-only code is in local*.go and
 // remote*.go, behind the mode interface.
 package main
 
 import (
 	"bufio"
+	"database/sql"
 	"embed"
 	"errors"
 	"flag"
@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -43,6 +42,7 @@ type config struct {
 	Password string
 
 	URL            *url.URL       // SPARK_URL, the address people open; nil when unset
+	LocalURL       string         // SPARK_LOCAL_URL: where the host reaches a local (connection.json); "" in remote mode
 	AllowNetwork   bool           // SPARK_ALLOW_NETWORK: a local answers to any host name
 	TrustedProxies []netip.Prefix // SPARK_TRUSTED_PROXIES
 
@@ -76,8 +76,12 @@ type server struct {
 	tmpl map[string]*template.Template
 	csrf string
 
-	settingsMu sync.Mutex // serializes read-modify-write of settings files
-	stateMu    sync.Mutex // serializes read-modify-write of state.json
+	store *store // spark.db: every read-modify-write goes through store.tx
+
+	// lock and rate protect the API keys' endpoints and the login. They live
+	// here, not in auth or a mode, so they exist when login is off.
+	lock *lockouts    // failed logins per account, wrong API keys per address
+	rate *rateLimiter // valid API calls per account
 }
 
 // mode is the boundary between the shared core and the mode-only code. The
@@ -121,13 +125,20 @@ func main() {
 	}
 	cfg.warnLoosened()
 
-	if err := ensureSettings(cfg.Root); err != nil {
-		log.Fatalf("settings: %v", err)
+	if err := os.MkdirAll(cfg.Root, 0o755); err != nil {
+		log.Fatalf("SparkRoot: %v", err)
+	}
+	st, err := openStore(cfg.Root)
+	if err != nil {
+		log.Fatalf("database: %v", err)
+	}
+	if err := importLegacy(st, cfg.Root, cfg.Mode); err != nil {
+		log.Fatalf("import: %v", err)
 	}
 
-	s := &server{cfg: cfg, tmpl: parseTemplates(), csrf: newCSRFToken()}
+	s := &server{cfg: cfg, store: st, tmpl: parseTemplates(), csrf: newCSRFToken(), lock: newLockouts(st), rate: newRateLimiter()}
 	if cfg.Username != "" {
-		if s.auth, err = newAuth(cfg); err != nil {
+		if s.auth, err = newAuth(cfg, st); err != nil {
 			log.Fatalf("login: %v", err)
 		}
 	} else {
@@ -139,6 +150,25 @@ func main() {
 		log.Fatalf("settings: %v", err)
 	}
 
+	log.Printf("listening on %s in %s mode, SparkRoot is %s", cfg.Addr, cfg.Mode, cfg.Root)
+	// A remote faces the Internet, so a client that opens connections and
+	// sends nothing must not hold them forever. Writes get longer than reads
+	// because a login can wait for a free password check.
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+	log.Fatal(srv.ListenAndServe())
+}
+
+// routes builds the handler for every page and endpoint, behind the edge.
+// Call it once login and the mode are set up, since routes are wrapped with
+// them.
+func (s *server) routes() http.Handler {
 	// Not in Go's built-in list, and the image has no /etc/mime.types.
 	mime.AddExtensionType(".woff2", "font/woff2")
 	static, _ := fs.Sub(staticFS, "static")
@@ -151,25 +181,13 @@ func main() {
 	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /{$}", s.auth.require(s.index))
 	mux.HandleFunc("GET /p/{key}", s.auth.require(s.project))
+	mux.HandleFunc("GET /p/{key}/spark.md", s.auth.require(s.download))
 	mux.HandleFunc("POST /p/{key}/state", s.auth.require(s.changeState))
 	mux.HandleFunc("GET /settings", s.auth.require(s.settings))
 	mux.HandleFunc("POST /settings/types", s.auth.require(s.updateSettings(s.changeProjectTypes)))
 	mux.HandleFunc("POST /settings/priorities", s.auth.require(s.updateSettings(s.changePriorityColors)))
 	s.mode.routes(mux)
-
-	log.Printf("listening on %s in %s mode, SparkRoot is %s", cfg.Addr, cfg.Mode, cfg.Root)
-	// A remote faces the Internet, so a client that opens connections and
-	// sends nothing must not hold them forever. Writes get longer than reads
-	// because a login can wait for a free password check.
-	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           s.edge(mux),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      2 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
-	}
-	log.Fatal(srv.ListenAndServe())
+	return s.edge(mux)
 }
 
 func parseTemplates() map[string]*template.Template {
@@ -208,16 +226,18 @@ func (s *server) index(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, http.StatusOK, "index", map[string]any{"Title": "Spark", "Cards": buildCards(projects, viewer(r))})
 }
 
-// project shows one card's files: one tab per owner, the viewer's own file
-// first selected, or the owner named by ?u=.
-func (s *server) project(w http.ResponseWriter, r *http.Request) {
+// selectFile finds the card for the request's {key} among the files this
+// viewer can see, and the file on it to show: the viewer's own, or the owner
+// named by ?u=, else the first. The project page and the spark.md download
+// both use it, so they always agree. When it answers false it has already
+// written the error.
+func (s *server) selectFile(w http.ResponseWriter, r *http.Request) (card *Card, selected *Project, ok bool) {
 	projects, err := s.loadProjects()
 	if err != nil {
 		log.Printf("load projects: %v", err)
 		http.Error(w, "Could not read the project directory. Check the server log.", http.StatusInternalServerError)
-		return
+		return nil, nil, false
 	}
-	var card *Card
 	for _, c := range buildCards(projects, viewer(r)) {
 		if c.Key == r.PathValue("key") {
 			card = c
@@ -225,9 +245,9 @@ func (s *server) project(w http.ResponseWriter, r *http.Request) {
 	}
 	if card == nil {
 		http.NotFound(w, r)
-		return
+		return nil, nil, false
 	}
-	selected := card.Files[0]
+	selected = card.Files[0]
 	if v := viewer(r); v != nil {
 		for _, f := range card.Files {
 			if f.Owner == v.Username {
@@ -242,6 +262,16 @@ func (s *server) project(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	return card, selected, true
+}
+
+// project shows one card's files: one tab per owner, the viewer's own file
+// first selected, or the owner named by ?u=.
+func (s *server) project(w http.ResponseWriter, r *http.Request) {
+	card, selected, ok := s.selectFile(w, r)
+	if !ok {
+		return
+	}
 	s.render(w, r, http.StatusOK, "project", map[string]any{
 		"Title":      selected.Name,
 		"Card":       card,
@@ -252,15 +282,46 @@ func (s *server) project(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// download sends the stored snapshot of the file the project page shows, as
+// an attachment: the bytes exactly as stored, never rendered. It serves only
+// what selectFile picks from the visible cards, so a hidden, invalid,
+// oversized or archived file, or another viewer's, is a 404 as on the page.
+func (s *server) download(w http.ResponseWriter, r *http.Request) {
+	_, selected, ok := s.selectFile(w, r)
+	if !ok {
+		return
+	}
+	// The row may have grown since the page was built; read it under the
+	// same size cap as the loader.
+	var content []byte
+	err := s.store.db.QueryRow(`SELECT CASE WHEN length(CAST(content AS BLOB)) > ? THEN NULL ELSE content END
+		FROM snapshots WHERE id = ?`, s.cfg.MaxFileBytes, selected.ID).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && content == nil) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("read snapshot %s: %v", selected.ID, err)
+		http.Error(w, "Could not read the snapshot. Check the server log.", http.StatusInternalServerError)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/markdown; charset=utf-8")
+	h.Set("Content-Disposition", `attachment; filename="spark.md"`)
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", strconv.Itoa(len(content)))
+	w.Write(content)
+}
+
 // colors serves the per-deployment type and priority colors as custom
 // properties for the card and band classes. Names and colors were checked
 // against strict patterns on load, so they are safe to write into CSS.
 func (s *server) colors(w http.ResponseWriter, r *http.Request) {
-	types, err := loadProjectTypes(s.cfg.Root)
+	types, err := s.loadProjectTypes()
 	if err != nil {
 		log.Printf("load project types: %v", err)
 	}
-	priorities, err := loadPriorityColors(s.cfg.Root)
+	priorities, err := s.loadPriorityColors()
 	if err != nil {
 		log.Printf("load priority colors: %v", err)
 		priorities = defaultPriorityColors
@@ -280,7 +341,7 @@ func (s *server) colors(w http.ResponseWriter, r *http.Request) {
 
 var configKeys = []string{
 	"SPARK_ROOT", "SPARK_ADDR", "SPARK_MODE", "SPARK_USERNAME", "SPARK_PASSWORD",
-	"SPARK_URL", "SPARK_ALLOW_NETWORK", "SPARK_TRUSTED_PROXIES",
+	"SPARK_URL", "SPARK_LOCAL_URL", "SPARK_ALLOW_NETWORK", "SPARK_TRUSTED_PROXIES",
 	"SPARK_PENALTY_START", "SPARK_LOCKOUT_AFTER", "SPARK_LOCKOUT", "SPARK_MIN_PASSWORD_LENGTH",
 	"SPARK_SESSION_IDLE", "SPARK_API_RATE", "SPARK_MAX_FILE_KB", "SPARK_ALLOW_HTTP_REMOTES",
 }
@@ -312,8 +373,7 @@ func loadConfig(path string) (config, error) {
 		cfg.Addr = "127.0.0.1:9140"
 	}
 	if cfg.Root == "" {
-		// Default to the folder the binary sits in, the same rule the
-		// collector uses.
+		// Default to the folder the binary sits in.
 		exe, err := os.Executable()
 		if err != nil {
 			return config{}, fmt.Errorf("SPARK_ROOT is not set and the binary location is unknown: %w", err)
@@ -384,6 +444,9 @@ func loadConfig(path string) (config, error) {
 	switch cfg.Mode {
 	case "", "local":
 		cfg.Mode = "local"
+		if cfg.LocalURL, err = localURL(vals["SPARK_LOCAL_URL"], cfg.Addr); err != nil {
+			return config{}, err
+		}
 	case "remote":
 		// The first admin's username tags their pushes, so it goes into
 		// filenames and is held to the same shape as every other username.

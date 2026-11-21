@@ -2,27 +2,25 @@
 
 ## Purpose
 
-`spark.md` is the sole source of truth for a project's Spark state.
+A Spark snapshot, `spark.md`, is the sole source of truth for a project's Spark state.
 
 This document defines the exact structure that both the Spark skill and Spark web application must follow.
 
-The skill generates `spark.md`.
+The skill generates the snapshot.
 
-The web application parses and renders `spark.md`.
+The web application parses and renders it.
 
 The format should remain intentionally small, stable, and predictable.
 
-## File Location
+## Delivery
 
-Each project stores its Spark snapshot at:
+The skill sends each snapshot to Spark, which stores it exactly as sent. The skill does not write it to the project folder.
 
-```text
-<project-root>/spark.md
-```
+Each project page offers the stored snapshot for download as `spark.md`.
 
 ## Front Matter
 
-Every `spark.md` file must begin with YAML front matter.
+Every snapshot must begin with YAML front matter.
 
 Required fields:
 
@@ -79,7 +77,7 @@ Requirements:
 
 ### Priority (not in the file)
 
-`spark.md` has no priority. Priority and archiving are set on the project's page in the web application and kept in `Config/state.json`, because the collector rewrites every snapshot on each run. A new project starts at `3`. A `priority` line left in an older snapshot is ignored.
+A snapshot has no priority. Priority and archiving are set on the project's page in the web application and kept in Spark's database, because every new snapshot replaces the last one whole. A new project starts at `3`. A `priority` line left in an older snapshot is ignored.
 
 The web application names each priority:
 
@@ -99,16 +97,14 @@ No other values are valid.
 
 Required controlled value.
 
-Each deployment keeps its own list, with a color for each type, in `Config/project_types.json` in SparkRoot. The skill lives in `SparkRoot/Skill/` (reached through a symlink), so the file is `../Config/project_types.json` from the skill folder's real path:
+Each deployment keeps its own list in Spark's settings, with a color for each type. The skill reads the names by running `spark_client.py types`, which prints one per line:
 
-```json
-[
-  {"name": "key-project", "color": "#7c3aed"},
-  {"name": "side-project", "color": "#64748b"}
-]
+```text
+key-project
+side-project
 ```
 
-The value is a `name` from that file: lowercase letters and digits, words joined by hyphens. Only listed names are valid; the web application hides a snapshot whose type is not listed.
+The value is one of those names: lowercase letters and digits, words joined by hyphens. Only listed names are valid; the web application hides a snapshot whose type is not listed.
 
 The defaults are `key-project`, `side-project`, `experiment` and `just-for-fun`.
 
@@ -355,17 +351,16 @@ The implementation details of that diagnostic behavior are left to the applicati
 
 ## Source of Truth
 
-The contents of `spark.md` are authoritative.
+The Markdown as sent is authoritative. Spark stores it verbatim and serves it back unchanged.
 
 Do not supplement or override Spark state using:
 
 - Git
 - filesystem modification timestamps
 - JSON sidecar files
-- databases
 - cached project metadata as an independent source of truth
 
-Caching parsed data for performance is acceptable as long as it is derived from `spark.md` and can be rebuilt from the files.
+Spark's database holds the Markdown itself, plus what the snapshot does not carry (priority and archiving). Keeping parsed data for performance is acceptable as long as it is derived from the stored Markdown and can be rebuilt from it.
 
 ## Design Principle
 

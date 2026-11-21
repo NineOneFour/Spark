@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"html/template"
 	"log"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -35,14 +33,14 @@ var listSections = map[string]bool{
 }
 
 type Project struct {
-	ID          string // filename without .md: the state.json key
+	ID          string // the snapshot id, the old filename without .md: the file_state key
 	Key         string // project__type: the card this file belongs to
 	Owner       string // username on remote; empty on local
 	Name        string
 	Description string
 	Updated     time.Time
-	Priority    string // 1-5, from state.json
-	Archived    bool   // from state.json
+	Priority    string // 1-5, from file_state
+	Archived    bool   // from file_state
 	Type        string
 	Sections    []Section
 }
@@ -65,12 +63,12 @@ type frontMatter struct {
 	ProjectType string `yaml:"project_type"`
 }
 
-// loadProjects reads every snapshot in SparkRoot/Projects, drops invalid
-// ones, applies state.json, and returns the rest (archived included) sorted
-// by name. The project_type must be one the mode accepts. Invalid files are
-// logged, not shown.
+// loadProjects reads every row of snapshots, drops invalid ones, applies
+// file_state, and returns the rest (archived included) sorted by name. The
+// project_type must be one the mode accepts. Invalid rows are logged, not
+// shown.
 func (s *server) loadProjects() ([]*Project, error) {
-	types, err := loadProjectTypes(s.cfg.Root)
+	types, err := s.loadProjectTypes()
 	if err != nil {
 		return nil, err
 	}
@@ -80,40 +78,53 @@ func (s *server) loadProjects() ([]*Project, error) {
 	}
 	validType := func(name string) bool { return s.mode.acceptsType(name, listed) }
 
-	dir := filepath.Join(s.cfg.Root, "Projects")
-	entries, err := os.ReadDir(dir)
+	// An oversized snapshot is not read out of the database at all. Every
+	// row is collected before any is parsed: the store has one connection,
+	// so nothing may query while rows are open.
+	type row struct {
+		id      string
+		size    int
+		content []byte
+	}
+	rows, err := s.store.db.Query(`SELECT id, length(CAST(content AS BLOB)),
+		CASE WHEN length(CAST(content AS BLOB)) > ? THEN NULL ELSE content END
+		FROM snapshots ORDER BY id`, s.cfg.MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var all []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.size, &r.content); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		all = append(all, r)
+	}
+	err = rows.Err()
+	rows.Close()
 	if err != nil {
 		return nil, err
 	}
 
 	var projects []*Project
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".md") {
-			continue
-		}
-		id := strings.TrimSuffix(name, ".md")
-		owner, key, ok := s.mode.fileKey(id)
+	for _, r := range all {
+		owner, key, ok := s.mode.fileKey(r.id)
 		if !ok {
-			reportInvalid(name, errors.New("filename does not match this mode's naming scheme"))
+			reportInvalid(r.id, errors.New("id does not match this mode's naming scheme"))
 			continue
 		}
-		// Every page reparses every file, so a huge one would slow them all.
-		if info, err := e.Info(); err == nil && info.Size() > int64(s.cfg.MaxFileBytes) {
-			reportInvalid(name, fmt.Errorf("larger than %d KB (SPARK_MAX_FILE_KB)", s.cfg.MaxFileBytes>>10))
+		// Every page reparses every snapshot, so a huge one would slow them all.
+		if r.size > s.cfg.MaxFileBytes {
+			reportInvalid(r.id, fmt.Errorf("larger than %d KB (SPARK_MAX_FILE_KB)", s.cfg.MaxFileBytes>>10))
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			reportInvalid(name, err)
-			continue
-		}
-		p, err := parseSnapshot(raw, validType)
-		reportInvalid(name, err)
+		p, err := parseSnapshot(r.content, validType)
+		reportInvalid(r.id, err)
 		if err != nil {
 			continue
 		}
-		p.ID, p.Owner, p.Key = id, owner, key
+		p.ID, p.Owner, p.Key = r.id, owner, key
 		projects = append(projects, p)
 	}
 	if err := s.applyState(projects); err != nil {
@@ -188,7 +199,7 @@ func buildCards(projects []*Project, v *account) []*Card {
 
 var (
 	invalidMu sync.Mutex
-	invalid   = map[string]string{} // filename -> last logged error
+	invalid   = map[string]string{} // snapshot id or other label -> last logged error
 )
 
 // reportInvalid logs a bad file once, rather than on every page view, and
@@ -207,7 +218,7 @@ func reportInvalid(name string, err error) {
 }
 
 // parseSnapshot checks a snapshot against format.md. The caller sets ID,
-// Owner and Key from the filename.
+// Owner and Key from the snapshot id.
 func parseSnapshot(raw []byte, validType func(string) bool) (*Project, error) {
 	fm, body, err := splitFrontMatter(raw)
 	if err != nil {

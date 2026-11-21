@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,8 +14,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -22,18 +21,19 @@ import (
 )
 
 const (
-	// pushEvery is how often Projects/ is checked for changed content. The
-	// collector rewrites every snapshot each run, so a push is decided by
-	// content hash, never by file time.
+	// pushEvery is how often the snapshots are checked for changed content.
+	// A snapshot is sent again each time it is posted, so a push is decided
+	// by content hash, never by time.
 	pushEvery = time.Minute
 	// pullEvery is how often each remote is asked for the priorities of
 	// this deployment's files.
 	pullEvery = 15 * time.Minute
 )
 
-// syncRecord is what was last pushed to (or agreed with) one remote, kept
-// in the file's state.json entry. A file is pushed again when its content,
-// priority or archive flag differs from the record.
+// syncRecord is what was last pushed to (or agreed with) one remote, kept in
+// the sync_records table. A snapshot is pushed again when its content hash
+// (SHA-256 of the stored bytes), priority or archive flag differs from the
+// record.
 type syncRecord struct {
 	Hash      string    `json:"hash"`
 	Priority  string    `json:"priority"`
@@ -141,30 +141,60 @@ func (l *localMode) syncLoop() {
 	}
 }
 
-// records returns a copy of every file's sync records.
+// records returns every snapshot's sync records, by id and then remote.
 func (l *localMode) records() map[string]map[string]syncRecord {
 	out := map[string]map[string]syncRecord{}
-	err := l.s.updateState(func(st map[string]*fileState) (bool, error) {
-		for id, e := range st {
-			out[id] = map[string]syncRecord{}
-			for name, rec := range e.Sync {
-				out[id][name] = *rec
+	rows, err := l.s.store.db.Query("SELECT id, remote, hash, priority, archived, remote_set FROM sync_records")
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, remote, set string
+			var rec syncRecord
+			if err = rows.Scan(&id, &remote, &rec.Hash, &rec.Priority, &rec.Archived, &set); err != nil {
+				break
 			}
+			if rec.RemoteSet, err = parseTime(set); err != nil {
+				break
+			}
+			if out[id] == nil {
+				out[id] = map[string]syncRecord{}
+			}
+			out[id][remote] = rec
 		}
-		return false, nil
-	})
+		if err == nil {
+			err = rows.Err()
+		}
+	}
 	if err != nil {
-		log.Printf("sync: load state: %v", err)
+		log.Printf("sync: load sync records: %v", err)
 	}
 	return out
+}
+
+// content returns a snapshot's stored bytes, or sql.ErrNoRows if it is gone.
+func (l *localMode) content(id string) ([]byte, error) {
+	var raw []byte
+	err := l.s.store.db.QueryRow("SELECT content FROM snapshots WHERE id = ?", id).Scan(&raw)
+	return raw, err
+}
+
+// saveRecord stores what was just pushed. A snapshot with no file_state row
+// (deleted since loadProjects) gets no record.
+func saveRecord(x execer, id, remote string, rec syncRecord) error {
+	_, err := x.Exec(`INSERT INTO sync_records (id, remote, hash, priority, archived, remote_set)
+		SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM file_state WHERE id = ?)
+		ON CONFLICT (id, remote) DO UPDATE SET hash = excluded.hash, priority = excluded.priority,
+			archived = excluded.archived, remote_set = excluded.remote_set`,
+		id, remote, rec.Hash, rec.Priority, rec.Archived, timeText(rec.RemoteSet), id)
+	return err
 }
 
 // push sends each file to every remote its type is assigned to, if it
 // changed since the last push there. A file archived here before it was ever
 // pushed stays here.
 func (l *localMode) push() {
-	remotes, err := readRemotes(l.s.cfg.Root)
-	reportInvalid(remotesFile, err)
+	remotes, err := readRemotes(l.s.store.db)
+	reportInvalid("remotes", err)
 	if len(remotes) == 0 {
 		return
 	}
@@ -182,9 +212,13 @@ func (l *localMode) push() {
 	stopped := map[string]bool{}
 
 	for _, p := range projects {
-		raw, err := os.ReadFile(filepath.Join(l.s.cfg.Root, "Projects", p.ID+".md"))
-		if err != nil {
+		raw, err := l.content(p.ID)
+		if errors.Is(err, sql.ErrNoRows) {
 			continue // removed since loadProjects
+		}
+		if err != nil {
+			log.Printf("sync: read %s: %v", p.ID, err)
+			continue
 		}
 		sum := sha256.Sum256(raw)
 		hash := hex.EncodeToString(sum[:])
@@ -232,18 +266,7 @@ func (l *localMode) push() {
 				// ours; leave the stamp alone so the next pull compares it.
 				sent.RemoteSet = rec.RemoteSet
 			}
-			err = l.s.updateState(func(st map[string]*fileState) (bool, error) {
-				e := st[p.ID]
-				if e == nil {
-					return false, nil
-				}
-				if e.Sync == nil {
-					e.Sync = map[string]*syncRecord{}
-				}
-				e.Sync[rc.Name] = &sent
-				return true, nil
-			})
-			if err != nil {
+			if err := saveRecord(l.s.store.db, p.ID, rc.Name, sent); err != nil {
 				log.Printf("sync: save state: %v", err)
 			}
 		}
@@ -255,8 +278,8 @@ func (l *localMode) push() {
 // not yet pushed is kept: it reaches the remote later, so it is the last
 // write there too.
 func (l *localMode) pull() {
-	remotes, err := readRemotes(l.s.cfg.Root)
-	reportInvalid(remotesFile, err)
+	remotes, err := readRemotes(l.s.store.db)
+	reportInvalid("remotes", err)
 	for _, rc := range remotes {
 		var got map[string]priorityEntry
 		l.pace(rc.Name, l.limitsFor(rc).RatePerMinute)
@@ -265,30 +288,66 @@ func (l *localMode) pull() {
 		if err != nil {
 			continue
 		}
-		err = l.s.updateState(func(st map[string]*fileState) (bool, error) {
-			changed := false
-			for id, pe := range got {
-				e := st[id]
-				if e == nil || e.Sync[rc.Name] == nil {
-					continue
-				}
-				rec := e.Sync[rc.Name]
-				if _, ok := priorityNames[pe.Priority]; !ok || !pe.PrioritySet.After(rec.RemoteSet) {
-					continue
-				}
-				if e.Priority != rec.Priority {
-					continue // changed here since the last push
-				}
-				e.Priority, e.PrioritySet = pe.Priority, pe.PrioritySet
-				rec.Priority, rec.RemoteSet = pe.Priority, pe.PrioritySet
-				changed = true
-			}
-			return changed, nil
-		})
-		if err != nil {
+		if err := l.takePriorities(rc.Name, got); err != nil {
 			log.Printf("sync: save state: %v", err)
 		}
 	}
+}
+
+// takePriorities applies the priorities a remote sent to the files that have
+// a sync record for it.
+func (l *localMode) takePriorities(remote string, got map[string]priorityEntry) error {
+	return l.s.store.tx(func(tx *sql.Tx) error {
+		type held struct {
+			priority    string // the file's
+			recPriority string // what the record says was pushed
+			remoteSet   time.Time
+		}
+		have := map[string]held{}
+		rows, err := tx.Query(`SELECT f.id, f.priority, s.priority, s.remote_set
+			FROM sync_records s JOIN file_state f ON f.id = s.id WHERE s.remote = ?`, remote)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, set string
+			var h held
+			if err = rows.Scan(&id, &h.priority, &h.recPriority, &set); err == nil {
+				h.remoteSet, err = parseTime(set)
+			}
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			have[id] = h
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+
+		for id, pe := range got {
+			h, ok := have[id]
+			if !ok {
+				continue
+			}
+			if _, ok := priorityNames[pe.Priority]; !ok || !pe.PrioritySet.After(h.remoteSet) {
+				continue
+			}
+			if h.priority != h.recPriority {
+				continue // changed here since the last push
+			}
+			set := timeText(pe.PrioritySet)
+			if _, err := tx.Exec("UPDATE file_state SET priority = ?, priority_set = ? WHERE id = ?", pe.Priority, set, id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("UPDATE sync_records SET priority = ?, remote_set = ? WHERE id = ? AND remote = ?", pe.Priority, set, id, remote); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // fetchRemoteTypes asks a remote which project types it accepts. It also

@@ -5,12 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,12 +74,15 @@ func (s *server) renderSettings(w http.ResponseWriter, r *http.Request, status i
 		"Title": "Settings · Spark",
 		"Error": errMsg,
 	}
+	if msg, ok := settingsNotices[r.URL.Query().Get("notice")]; ok {
+		data["Notice"] = msg
+	}
 	if s.mode.canEditSettings(v) {
-		types, err := loadProjectTypes(s.cfg.Root)
+		types, err := s.loadProjectTypes()
 		if err != nil {
 			log.Printf("load project types: %v", err)
 		}
-		colors, err := loadPriorityColors(s.cfg.Root)
+		colors, err := s.loadPriorityColors()
 		if err != nil {
 			log.Printf("load priority colors: %v", err)
 			colors = defaultPriorityColors
@@ -114,8 +117,9 @@ func (s *server) renderSettings(w http.ResponseWriter, r *http.Request, status i
 }
 
 // updateSettings wraps a settings change: it checks the post and the
-// viewer's right to change shared settings, serializes writes, and either
-// redirects back to the page or shows the error there.
+// viewer's right to change shared settings, and either redirects back to the
+// page or shows the error there. A change writes through store.tx, so it
+// lands whole or not at all.
 func (s *server) updateSettings(change func(r *http.Request) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkPost(r) {
@@ -126,12 +130,13 @@ func (s *server) updateSettings(change func(r *http.Request) error) http.Handler
 			http.Error(w, "Only an admin can change this.", http.StatusForbidden)
 			return
 		}
-		s.settingsMu.Lock()
 		err := change(r)
-		s.settingsMu.Unlock()
 
 		var userErr userError
+		var notice settingsNotice
 		switch {
+		case errors.As(err, &notice):
+			http.Redirect(w, r, "/settings?notice="+string(notice), http.StatusSeeOther)
 		case errors.As(err, &userErr):
 			s.renderSettings(w, r, http.StatusBadRequest, userErr.Error(), nil)
 		case err != nil:
@@ -143,6 +148,19 @@ func (s *server) updateSettings(change func(r *http.Request) error) http.Handler
 	}
 }
 
+// settingsNotice is returned by a settings change that worked and wants the
+// page to say so: the redirect carries its code, which names one of the fixed
+// messages in settingsNotices. Nothing typed or secret goes in the URL.
+type settingsNotice string
+
+func (e settingsNotice) Error() string { return settingsNotices[string(e)] }
+
+const noticeKeyReplaced settingsNotice = "key-replaced"
+
+var settingsNotices = map[string]string{
+	string(noticeKeyReplaced): "The skill key was replaced and connection.json was rewritten. The skills read the new key on their next run; the old key no longer works.",
+}
+
 // userError is a problem with what was typed into a form, shown on the page.
 type userError string
 
@@ -151,44 +169,44 @@ func (e userError) Error() string { return string(e) }
 func (s *server) changeProjectTypes(r *http.Request) error {
 	name := strings.TrimSpace(r.PostFormValue("name"))
 	color := strings.ToLower(r.PostFormValue("color"))
+	action := r.PostFormValue("action")
 
-	// Work on the file as written, so entries the page can't show (invalid
-	// ones) are kept for the user to fix by hand rather than silently lost.
-	var types []projectType
-	path := filepath.Join(configDir(s.cfg.Root), projectTypesFile)
-	if err := readJSON(path, &types); err != nil {
+	// Work on the rows as stored, so entries the page can't show (invalid
+	// ones) are kept for the user to fix rather than silently lost.
+	return s.store.tx(func(tx *sql.Tx) error {
+		types, err := readProjectTypes(tx)
+		if err != nil {
+			return err
+		}
+		exists := slices.ContainsFunc(types, func(t projectType) bool { return t.Name == name })
+
+		switch action {
+		case "add", "save":
+			if action == "add" {
+				if !typeNameRe.MatchString(name) {
+					return userError("A type name uses lowercase letters and digits, with words joined by hyphens, like client-work.")
+				}
+				if exists {
+					return userError(fmt.Sprintf("%s already exists.", name))
+				}
+			} else if !exists {
+				return userError(fmt.Sprintf("%s no longer exists.", name))
+			}
+			if !colorRe.MatchString(color) {
+				return userError("Pick a color.")
+			}
+			if action == "add" {
+				_, err = tx.Exec("INSERT INTO project_types (name, color, position) VALUES (?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM project_types))", name, color)
+			} else {
+				_, err = tx.Exec("UPDATE project_types SET color = ? WHERE name = ?", color, name)
+			}
+		case "remove":
+			_, err = tx.Exec("DELETE FROM project_types WHERE name = ?", name)
+		default:
+			return userError("Unknown action.")
+		}
 		return err
-	}
-	i := slices.IndexFunc(types, func(t projectType) bool { return t.Name == name })
-
-	switch action := r.PostFormValue("action"); action {
-	case "add", "save":
-		if action == "add" {
-			if !typeNameRe.MatchString(name) {
-				return userError("A type name uses lowercase letters and digits, with words joined by hyphens, like client-work.")
-			}
-			if i >= 0 {
-				return userError(fmt.Sprintf("%s already exists.", name))
-			}
-		} else if i < 0 {
-			return userError(fmt.Sprintf("%s no longer exists.", name))
-		}
-		if !colorRe.MatchString(color) {
-			return userError("Pick a color.")
-		}
-		if action == "add" {
-			types = append(types, projectType{name, color})
-		} else {
-			types[i].Color = color
-		}
-	case "remove":
-		if i >= 0 {
-			types = slices.Delete(types, i, i+1)
-		}
-	default:
-		return userError("Unknown action.")
-	}
-	return writeJSON(path, types)
+	})
 }
 
 func (s *server) changePriorityColors(r *http.Request) error {
@@ -200,5 +218,10 @@ func (s *server) changePriorityColors(r *http.Request) error {
 		}
 		colors[p] = c
 	}
-	return writeJSON(filepath.Join(configDir(s.cfg.Root), priorityColorsFile), colors)
+	return s.store.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM priority_colors"); err != nil {
+			return err
+		}
+		return insertPriorityColors(tx, colors)
+	})
 }

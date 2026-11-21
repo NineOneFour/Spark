@@ -6,8 +6,9 @@
 #   web/e2e/run.sh -test.run TestPushAndPull    (go test flags go last)
 #
 # Go builds in the golang:1.27.4 container, so the host needs only Docker and
-# python3 (for the collector). Builds and the Go cache go in .e2e/ at the
-# repo root; the image is tagged spark:e2e, so it never replaces spark.
+# python3 (for spark_client.py, which posts to a local the way the skill does).
+# Builds and the Go cache go in .e2e/ at the repo root; the image is tagged
+# spark:e2e, so it never replaces spark.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -34,7 +35,8 @@ else
   set -- -web "$OUT/bin/web" "$@"
 fi
 
-# go test runs a package from its own folder; the tests find collector.py
-# relative to it.
+# go test runs a package from its own folder; the tests find
+# collector/spark_client.py relative to it and copy it into each local's
+# SparkRoot (the image's entrypoint does that in -docker mode).
 cd "$HERE"
 exec "$OUT/bin/e2e.test" -test.v "$@"

@@ -1,14 +1,15 @@
 //go:build e2e
 
 // Package e2e runs whole Spark deployments, a remote and the locals that push
-// to it, and drives them the way people and cron do: HTTP forms, the sync API,
-// and collector.py on real folders. Each Spark is either a web process or a
-// container from the image. It runs only on demand, through run.sh.
+// to it, and drives them the way people and the host skills do: HTTP forms,
+// the sync API, and spark_client.py posting to a local through SparkRoot's
+// connection.json. Each Spark is either a web process or a container from the
+// image. It runs only on demand, through run.sh.
 package e2e
 
 import (
 	"bytes"
-	"encoding/json"
+	"database/sql"
 	"flag"
 	"fmt"
 	"io"
@@ -24,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite" // the tests read and edit spark.db the way an operator could
 )
 
 var (
@@ -32,10 +35,10 @@ var (
 )
 
 const (
-	collectorSrc = "../../collector/collector.py" // tests run from web/e2e
-	adminPass    = "admin-password-long"
-	samPass      = "sam-password-long"
-	waitLimit    = 20 * time.Second
+	clientSrc = "../../collector/spark_client.py" // tests run from web/e2e
+	adminPass = "admin-password-long"
+	samPass   = "sam-password-long"
+	waitLimit = 20 * time.Second
 )
 
 // network is the Docker network the containers share, so a local reaches a
@@ -91,15 +94,19 @@ func startSpark(t *testing.T, name string, env ...string) *spark {
 	} else {
 		s.peer = s.url
 		s.env = append(s.env, "SPARK_ROOT="+s.root, fmt.Sprintf("SPARK_ADDR=127.0.0.1:%d", s.port))
-		// The image's entrypoint puts collector.py in SparkRoot; do it here.
-		data, err := os.ReadFile(collectorSrc)
+		// The image's entrypoint puts spark_client.py in SparkRoot; do it here.
+		data, err := os.ReadFile(clientSrc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(s.root, "collector.py"), data, 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(s.root, "spark_client.py"), data, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A local writes this URL into connection.json for the host. In a
+	// container the published port is not the one it listens on, so it
+	// can't guess; a remote ignores it.
+	s.env = append(s.env, "SPARK_LOCAL_URL="+s.url)
 	t.Cleanup(s.remove) // runs before t.TempDir removes the root
 	s.start()
 	return s
@@ -325,55 +332,139 @@ func waitFor(t *testing.T, what string, check func() error) {
 }
 
 type fileState struct {
-	Priority  string     `json:"priority"`
-	Archived  bool       `json:"archived"`
-	ArchiveAt *time.Time `json:"archive_at"`
+	Priority  string
+	Archived  bool
+	ArchiveAt *time.Time
 }
 
-// setArchiveAt edits one entry of state.json by hand, standing in for the
+// openDB opens a Spark's spark.db for the test to read or change by hand. It
+// works while Spark runs (the rollback journal and a busy timeout make the
+// two take turns) and while it is stopped. The caller closes it.
+func openDB(t *testing.T, root string) *sql.DB {
+	t.Helper()
+	dsn := (&url.URL{Scheme: "file", Path: filepath.Join(root, "spark.db"), RawQuery: url.Values{"_pragma": {"busy_timeout(10000)"}}.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	return db
+}
+
+// setArchiveAt sets a file's archive date by hand, standing in for the
 // passage of time.
 func setArchiveAt(t *testing.T, root, id, at string) {
 	t.Helper()
-	path := filepath.Join(root, "Config", "state.json")
-	data, err := os.ReadFile(path)
+	db := openDB(t, root)
+	defer db.Close()
+	res, err := db.Exec("UPDATE file_state SET archive_at = ? WHERE id = ?", at, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := map[string]map[string]any{}
-	if err := json.Unmarshal(data, &st); err != nil {
-		t.Fatal(err)
-	}
-	if st[id] == nil {
+	if n, _ := res.RowsAffected(); n != 1 {
 		t.Fatalf("no state for %s", id)
-	}
-	st[id]["archive_at"] = at
-	data, _ = json.Marshal(st)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
-func readState(root string) (map[string]fileState, error) {
-	st := map[string]fileState{}
-	data, err := os.ReadFile(filepath.Join(root, "Config", "state.json"))
+// readState returns every file_state row by snapshot id.
+func readState(t *testing.T, root string) (map[string]fileState, error) {
+	t.Helper()
+	db := openDB(t, root)
+	defer db.Close()
+	rows, err := db.Query("SELECT id, priority, archived, archive_at FROM file_state")
 	if err != nil {
 		return nil, err
 	}
-	return st, json.Unmarshal(data, &st)
+	defer rows.Close()
+	st := map[string]fileState{}
+	for rows.Next() {
+		var id string
+		var f fileState
+		var at sql.NullString
+		if err := rows.Scan(&id, &f.Priority, &f.Archived, &at); err != nil {
+			return nil, err
+		}
+		if at.Valid {
+			parsed, err := time.Parse(time.RFC3339Nano, at.String)
+			if err != nil {
+				return nil, err
+			}
+			f.ArchiveAt = &parsed
+		}
+		st[id] = f
+	}
+	return st, rows.Err()
 }
 
 type remoteConfig struct {
-	Name  string   `json:"name"`
-	Types []string `json:"types"`
+	Name  string
+	Types []string // local project types pushed to this remote
 }
 
-func readRemotes(root string) ([]remoteConfig, error) {
-	var rcs []remoteConfig
-	data, err := os.ReadFile(filepath.Join(root, "Config", "remotes.json"))
+// readRemotes returns a local's remotes with the types ticked for each.
+func readRemotes(t *testing.T, root string) ([]remoteConfig, error) {
+	t.Helper()
+	db := openDB(t, root)
+	defer db.Close()
+	rows, err := db.Query("SELECT name FROM remotes ORDER BY position")
 	if err != nil {
 		return nil, err
 	}
-	return rcs, json.Unmarshal(data, &rcs)
+	var rcs []remoteConfig
+	for rows.Next() {
+		var rc remoteConfig
+		if err := rows.Scan(&rc.Name); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rcs = append(rcs, rc)
+	}
+	rows.Close()
+	for i := range rcs {
+		trows, err := db.Query("SELECT type FROM remote_types WHERE remote = ? ORDER BY type", rcs[i].Name)
+		if err != nil {
+			return nil, err
+		}
+		for trows.Next() {
+			var typ string
+			if err := trows.Scan(&typ); err != nil {
+				trows.Close()
+				return nil, err
+			}
+			rcs[i].Types = append(rcs[i].Types, typ)
+		}
+		trows.Close()
+	}
+	return rcs, nil
+}
+
+// snapshotRow returns nil if the snapshot id is stored in root's spark.db,
+// and an error saying so if it is not.
+func snapshotRow(t *testing.T, root, id string) error {
+	t.Helper()
+	db := openDB(t, root)
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM snapshots WHERE id = ?", id).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%s is not stored", id)
+	}
+	return nil
+}
+
+// wipe removes a snapshot and its state from a stopped Spark, standing in for
+// a remote that lost its data.
+func wipe(t *testing.T, root, id string) {
+	t.Helper()
+	db := openDB(t, root)
+	defer db.Close()
+	for _, table := range []string{"snapshots", "file_state", "sync_records", "paths"} {
+		if _, err := db.Exec("DELETE FROM "+table+" WHERE id = ?", id); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func fileExists(root, rel string) error {

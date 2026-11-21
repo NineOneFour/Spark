@@ -2,7 +2,7 @@
 project: Project Name
 description: One-sentence description for the dashboard card.
 last_updated: YYYY-MM-DDTHH:MM:SS±HH:MM
-project_type: <a name from ../Config/project_types.json>
+project_type: <a name printed by spark_client.py types>
 ---
 
 # Project Description

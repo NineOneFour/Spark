@@ -10,6 +10,7 @@
     <p class="band-meta">
       Snapshot from <time datetime="{{.Updated.Format "2006-01-02T15:04:05Z07:00"}}">{{date .Updated}}</time>{{if .Owner}} by {{.Owner}}{{end}}
     </p>
+    <p class="band-meta"><a href="/p/{{.Key}}/spark.md{{if .Owner}}?u={{.Owner}}{{end}}">Download spark.md</a></p>
     {{if $.CanEdit}}
     <form method="post" action="/p/{{.Key}}/state" class="state">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">

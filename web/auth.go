@@ -6,32 +6,29 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"net/http"
-	"path/filepath"
 	"regexp"
 	"runtime"
-	"sync"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
-// Login is the same in both modes: accounts in Config/accounts.json with
+// Login is the same in both modes: accounts in the accounts table with
 // bcrypt passwords, and server-side sessions (sessions.go). Local has one account, from
 // SPARK_USERNAME/SPARK_PASSWORD. Remote starts with that account as admin
 // and adds more by invite (remote_accounts.go).
 const (
-	accountsFile   = "accounts.json"
-	sessionKeyFile = "session_key.json"
-	sessionCookie  = "spark_session"
-	loginCookie    = "spark_login"
-	sessionLength  = 30 * 24 * time.Hour
+	sessionCookie = "spark_session"
+	loginCookie   = "spark_login"
+	sessionLength = 30 * 24 * time.Hour
 )
 
 // Usernames tag pushed files on remote (username__project__type.md), so they
@@ -80,6 +77,9 @@ type invite struct {
 	Expires  time.Time `json:"expires"`
 }
 
+// accountsData is the accounts, with their keys, as read from the database.
+// Invites is only the shape of the old accounts.json the import reads;
+// readInvites reads the invites table.
 type accountsData struct {
 	Accounts []*account `json:"accounts"`
 	Invites  []*invite  `json:"invites,omitempty"`
@@ -95,12 +95,10 @@ func (d *accountsData) find(username string) *account {
 }
 
 type auth struct {
-	root     string
+	store    *store
 	key      []byte // derives form tokens
 	sessions *sessionStore
 
-	mu   sync.Mutex // serializes read-modify-write of accounts.json
-	lock *lockouts  // failed logins, per account
 	// slots caps how many passwords are checked at once. bcrypt is slow on
 	// purpose, so guesses spread over many usernames can't take every CPU.
 	slots chan struct{}
@@ -109,83 +107,154 @@ type auth struct {
 // newAuth loads the key and the sessions, and makes sure the env account
 // exists with the env password, as admin. Changing the password in the env
 // changes it here, and logs that account out everywhere.
-func newAuth(cfg config) (*auth, error) {
-	root, username, password := cfg.Root, cfg.Username, cfg.Password
-	key, err := loadSessionKey(root)
+func newAuth(cfg config, st *store) (*auth, error) {
+	username, password := cfg.Username, cfg.Password
+	key, err := loadSessionKey(st)
 	if err != nil {
 		return nil, err
 	}
-	st, err := loadSessions(root, cfg.SessionIdle)
-	if err != nil {
-		return nil, err
-	}
-	a := &auth{root: root, key: key, sessions: st, lock: newLockouts(root), slots: make(chan struct{}, runtime.NumCPU())}
+	a := &auth{store: st, key: key, sessions: newSessionStore(st, cfg.SessionIdle), slots: make(chan struct{}, runtime.NumCPU())}
 	changed := false
-	err = a.update(func(d *accountsData) (bool, error) {
-		acct := d.find(username)
-		if acct == nil {
-			acct = &account{Username: username}
-			d.Accounts = append(d.Accounts, acct)
-		} else if bcrypt.CompareHashAndPassword([]byte(acct.Password), []byte(password)) == nil && acct.Admin {
-			return false, nil
+	err = st.tx(func(tx *sql.Tx) error {
+		acct, err := getAccount(tx, username)
+		if err != nil {
+			return err
+		}
+		if acct != nil && bcrypt.CompareHashAndPassword([]byte(acct.Password), []byte(password)) == nil && acct.Admin {
+			return nil
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {
-			return false, err
+			return err
 		}
-		acct.Password, acct.Admin = string(hash), true
-		changed = true
-		return true, nil
+		if acct == nil {
+			_, err = tx.Exec("INSERT INTO accounts (username, password, admin) VALUES (?, ?, 1)", username, string(hash))
+		} else {
+			_, err = tx.Exec("UPDATE accounts SET password = ?, admin = 1 WHERE username = ?", string(hash), username)
+		}
+		changed = err == nil
+		return err
 	})
 	if err == nil && changed {
-		err = st.endAll(username, "")
+		err = a.sessions.endAll(username, "")
 	}
 	return a, err
 }
 
 // loadSessionKey reads the key form tokens are derived from, creating it on
-// first start. It is kept in Config so open forms survive a restart.
-func loadSessionKey(root string) ([]byte, error) {
-	path := filepath.Join(configDir(root), sessionKeyFile)
-	var stored struct {
-		Key string `json:"key"`
-	}
-	err := readJSON(path, &stored)
-	if errors.Is(err, fs.ErrNotExist) {
-		stored.Key = randomToken(64)
-		if err := writeJSON(path, stored); err != nil {
-			return nil, err
+// first start. It is kept in the database so open forms survive a restart.
+func loadSessionKey(st *store) ([]byte, error) {
+	var key string
+	err := st.tx(func(tx *sql.Tx) error {
+		err := tx.QueryRow("SELECT value FROM meta WHERE key = 'session_key'").Scan(&key)
+		if errors.Is(err, sql.ErrNoRows) {
+			key = randomToken(64)
+			if err := setMeta(tx, "session_key", key); err != nil {
+				return err
+			}
+			log.Printf("created the session key in %s", dbFile)
+			return nil
 		}
-		log.Printf("created %s", path)
-	} else if err != nil {
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	return base64.RawURLEncoding.DecodeString(stored.Key)
+	return base64.RawURLEncoding.DecodeString(key)
 }
 
 func (a *auth) load() (*accountsData, error) {
-	d := &accountsData{}
-	err := readJSON(filepath.Join(configDir(a.root), accountsFile), d)
-	if errors.Is(err, fs.ErrNotExist) {
-		return d, nil
-	}
-	return d, err
+	return readAccounts(a.store.db)
 }
 
-// update runs change on accounts.json under the lock and writes it back if
-// change reports that it changed something.
-func (a *auth) update(change func(d *accountsData) (bool, error)) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	d, err := a.load()
+// readAccounts returns every account with its API keys. One statement reads
+// them, so the keys always belong to the accounts returned. The result is
+// never nil.
+func readAccounts(q queryer) (*accountsData, error) {
+	return queryAccounts(q, "")
+}
+
+// getAccount returns one account with its keys, or nil if there is none.
+func getAccount(q queryer, username string) (*account, error) {
+	d, err := queryAccounts(q, "WHERE a.username = ?", username)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	changed, err := change(d)
-	if err != nil || !changed {
-		return err
+	return d.find(username), nil
+}
+
+// queryAccounts runs the account query with a WHERE clause of this file's own
+// (never request text; values go in args).
+func queryAccounts(q queryer, where string, args ...any) (*accountsData, error) {
+	d := &accountsData{}
+	rows, err := q.Query(`SELECT a.username, a.password, a.admin, k.name, k.hash, k.created, k.last_used
+		FROM accounts a LEFT JOIN api_keys k ON k.username = a.username `+where+`
+		ORDER BY a.username, k.rowid`, args...)
+	if err != nil {
+		return d, err
 	}
-	return writeJSON(filepath.Join(configDir(a.root), accountsFile), d)
+	defer rows.Close()
+	var cur *account
+	for rows.Next() {
+		var username, password string
+		var admin bool
+		var name, hash, created, lastUsed sql.NullString
+		if err := rows.Scan(&username, &password, &admin, &name, &hash, &created, &lastUsed); err != nil {
+			return d, err
+		}
+		if cur == nil || cur.Username != username {
+			cur = &account{Username: username, Password: password, Admin: admin}
+			d.Accounts = append(d.Accounts, cur)
+		}
+		if !hash.Valid {
+			continue
+		}
+		k := apiKey{Name: name.String, Hash: hash.String}
+		if k.Created, err = parseTime(created.String); err != nil {
+			return d, fmt.Errorf("api_keys %q: created: %w", username, err)
+		}
+		if lastUsed.Valid {
+			at, err := parseTime(lastUsed.String)
+			if err != nil {
+				return d, fmt.Errorf("api_keys %q: last_used: %w", username, err)
+			}
+			k.LastUsed = &at
+		}
+		cur.Keys = append(cur.Keys, k)
+	}
+	return d, rows.Err()
+}
+
+// readInvites returns the invites, the soonest to expire first.
+func readInvites(q queryer) ([]*invite, error) {
+	rows, err := q.Query("SELECT username, hash, expires FROM invites")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var invites []*invite
+	for rows.Next() {
+		inv := &invite{}
+		var expires string
+		if err := rows.Scan(&inv.Username, &inv.Hash, &expires); err != nil {
+			return nil, err
+		}
+		if inv.Expires, err = parseTime(expires); err != nil {
+			return nil, fmt.Errorf("invites %q: expires: %w", inv.Username, err)
+		}
+		invites = append(invites, inv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(invites, func(a, b *invite) int { return a.Expires.Compare(b.Expires) })
+	return invites, nil
+}
+
+func accountExists(q queryer, username string) (bool, error) {
+	var n int
+	err := q.QueryRow("SELECT COUNT(*) FROM accounts WHERE username = ?", username).Scan(&n)
+	return n > 0, err
 }
 
 // passwordTag ties form tokens to the password, so a password change
@@ -368,7 +437,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	known := d.find(username) != nil
-	v, err := s.auth.lock.begin(username, known)
+	v, err := s.lock.begin(username, known)
 	if err != nil {
 		log.Printf("load lockouts: %v", err)
 		http.Error(w, "Could not log you in. Check the server log.", http.StatusInternalServerError)
@@ -383,7 +452,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acct := s.auth.checkCredentials(d, username, password)
-	e, err := s.auth.lock.end(s.cfg, username, known, acct != nil)
+	e, err := s.lock.end(s.cfg, username, known, acct != nil)
 	if err != nil {
 		log.Printf("save lockouts: %v", err)
 	}

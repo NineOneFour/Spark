@@ -1,11 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,8 +10,8 @@ import (
 	"strings"
 )
 
-// Settings live as JSON files in SparkRoot/Config, one file per concern.
-// The web app writes only Config, plus pushed snapshots on remote.
+// Settings live in spark.db (store.go). The names below are the old
+// Config/*.json files, which the first-start import still reads (import.go).
 const (
 	scanRootsFile      = "scan_roots.json"
 	projectTypesFile   = "project_types.json"
@@ -48,44 +45,30 @@ var (
 	colorRe    = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 )
 
-func configDir(root string) string { return filepath.Join(root, "Config") }
-
-// ensureSettings creates SparkRoot's folders and any missing settings file
-// with its defaults. Existing files are never touched.
-func ensureSettings(root string) error {
-	for _, dir := range []string{filepath.Join(root, "Projects"), configDir(root)} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
+// readProjectTypes returns the project_types rows as stored, in order, valid
+// or not.
+func readProjectTypes(q queryer) ([]projectType, error) {
+	rows, err := q.Query("SELECT name, color FROM project_types ORDER BY position, name")
+	if err != nil {
+		return nil, err
 	}
-	return ensureFiles(root, map[string]any{
-		projectTypesFile:   defaultProjectTypes,
-		priorityColorsFile: defaultPriorityColors,
-	})
+	defer rows.Close()
+	var types []projectType
+	for rows.Next() {
+		var t projectType
+		if err := rows.Scan(&t.Name, &t.Color); err != nil {
+			return nil, err
+		}
+		types = append(types, t)
+	}
+	return types, rows.Err()
 }
 
-// ensureFiles writes each missing Config file with its default value.
-func ensureFiles(root string, defaults map[string]any) error {
-	for name, v := range defaults {
-		path := filepath.Join(configDir(root), name)
-		if _, err := os.Stat(path); err == nil {
-			continue
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err := writeJSON(path, v); err != nil {
-			return err
-		}
-		log.Printf("created %s with defaults", path)
-	}
-	return nil
-}
-
-// loadProjectTypes returns the valid entries of project_types.json. Bad
-// entries are logged once and dropped, so one typo doesn't hide every card.
-func loadProjectTypes(root string) ([]projectType, error) {
-	var raw []projectType
-	if err := readJSON(filepath.Join(configDir(root), projectTypesFile), &raw); err != nil {
+// loadProjectTypes returns the valid project types. Bad ones are logged once
+// and dropped, so one typo doesn't hide every card.
+func (s *server) loadProjectTypes() ([]projectType, error) {
+	raw, err := readProjectTypes(s.store.db)
+	if err != nil {
 		return nil, err
 	}
 	var types []projectType
@@ -97,15 +80,27 @@ func loadProjectTypes(root string) ([]projectType, error) {
 		}
 		types = append(types, t)
 	}
-	reportInvalid(projectTypesFile+" entries", invalidEntries(bad))
+	reportInvalid("project type entries", invalidEntries(bad))
 	return types, nil
 }
 
 // loadPriorityColors returns a color for each priority 1-5, falling back to
 // the default for any that are missing or invalid.
-func loadPriorityColors(root string) (map[string]string, error) {
-	var raw map[string]string
-	if err := readJSON(filepath.Join(configDir(root), priorityColorsFile), &raw); err != nil {
+func (s *server) loadPriorityColors() (map[string]string, error) {
+	raw := map[string]string{}
+	rows, err := s.store.db.Query("SELECT priority, color FROM priority_colors")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p, c string
+		if err := rows.Scan(&p, &c); err != nil {
+			return nil, err
+		}
+		raw[p] = c
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	colors := map[string]string{}
@@ -122,8 +117,14 @@ func loadPriorityColors(root string) (map[string]string, error) {
 		colors[p] = def
 	}
 	sort.Strings(bad)
-	reportInvalid(priorityColorsFile+" entries", invalidEntries(bad))
+	reportInvalid("priority color entries", invalidEntries(bad))
 	return colors, nil
+}
+
+// setMeta stores one meta value, replacing the old one.
+func setMeta(x execer, key, value string) error {
+	_, err := x.Exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, value)
+	return err
 }
 
 func invalidEntries(bad []string) error {
@@ -131,27 +132,6 @@ func invalidEntries(bad []string) error {
 		return nil
 	}
 	return errors.New(strings.Join(bad, ", "))
-}
-
-func readJSON(path string, v any) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(data, v); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	return nil
-}
-
-// writeJSON writes through a temp file and a rename, because the collector
-// and other outside sources can read Config at any moment.
-func writeJSON(path string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(data, '\n'))
 }
 
 // writeFileAtomic writes data to path through a temp file and a rename, so a
